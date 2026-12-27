@@ -327,8 +327,10 @@ void m5_encode_draft_argmax(
     OxilCommandStream& s, const Mistral5PsoTable& psos, const Mistral5EngineImpl& eng,
     id<MTLBuffer> h_buf, std::size_t h_off, std::size_t out_ids_off = 0u) {
   if (eng.draft_lm_q3_ready) {
+    const std::uint32_t n_blocks =
+        m5_lm_head_argmax_blocks(eng.vocab_size, 1u, eng.argmax_v_buf, eng.argmax_i_buf);
     struct M5LmHeadArgmaxHost { std::uint32_t T, V, K, n_blocks; };
-    const M5LmHeadArgmaxHost lhp{1u, eng.vocab_size, eng.dim, 256u};
+    const M5LmHeadArgmaxHost lhp{1u, eng.vocab_size, eng.dim, n_blocks};
     s.set_pipeline(psos.q3_lm_head_argmax);
     s.set_buffer(mk_buf(h_buf, h_off), 0u);
     s.set_buffer(mk_buf(eng.draft_lm_q3_w), 1u);
@@ -337,10 +339,10 @@ void m5_encode_draft_argmax(
     s.set_buffer(mk_buf(eng.argmax_v_buf), 4u);
     s.set_buffer(mk_buf(eng.argmax_i_buf), 5u);
     s.set_bytes(&lhp, sizeof(lhp), 6u);
-    s.dispatch(MTLSizeMake(256u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
     struct M5ArgmaxHost { std::uint32_t T, V, n_blocks, pad0; };
-    const M5ArgmaxHost ap{1u, eng.vocab_size, 256u, 0u};
+    const M5ArgmaxHost ap{1u, eng.vocab_size, n_blocks, 0u};
     s.set_pipeline(psos.argmax_s2);
     s.set_buffer(mk_buf(eng.argmax_v_buf), 0u);
     s.set_buffer(mk_buf(eng.argmax_i_buf), 1u);

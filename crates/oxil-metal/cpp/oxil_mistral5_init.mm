@@ -470,7 +470,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->tok_id_buf = [dev newBufferWithLength:2048u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
-        std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
+        std::max<std::size_t>(4096u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
     eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
     eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->argmax_out_buf = [dev newBufferWithLength:16u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];

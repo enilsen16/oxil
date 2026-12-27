@@ -644,6 +644,9 @@ void m5_encode_argmax(
     std::uint32_t T,
     std::uint32_t V);
 
+std::uint32_t m5_lm_head_argmax_blocks(
+    std::uint32_t eff_v, std::uint32_t T, id<MTLBuffer> blk_v, id<MTLBuffer> blk_i) noexcept;
+
 void m5_encode_lm_head_argmax(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,

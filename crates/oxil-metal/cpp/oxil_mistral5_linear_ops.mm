@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -370,6 +371,21 @@ void m5_encode_linear(
   }
 }
 
+std::uint32_t m5_lm_head_argmax_blocks(
+    std::uint32_t eff_v, std::uint32_t T, id<MTLBuffer> blk_v, id<MTLBuffer> blk_i) noexcept {
+  const std::uint32_t cap_blocks = static_cast<std::uint32_t>(
+      std::min(blk_v.length, blk_i.length) / (std::size_t(std::max(1u, T)) * sizeof(float)));
+  static const std::uint32_t target_blocks = []() -> std::uint32_t {
+    if (const char* env = std::getenv("OXIL_M5_LM_BLOCKS")) {
+      const long v = std::strtol(env, nullptr, 10);
+      if (v >= 64 && v <= 4096) return static_cast<std::uint32_t>(v);
+    }
+    return 2048u;
+  }();
+  return std::clamp<std::uint32_t>(
+      (eff_v + 63u) / 64u, 1u, std::max<std::uint32_t>(1u, std::min(cap_blocks, target_blocks)));
+}
+
 void m5_encode_lm_head_argmax(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
@@ -381,8 +397,8 @@ void m5_encode_lm_head_argmax(
     std::size_t out_ids_off,
     std::uint32_t T,
     std::uint32_t V_scan) {
-  const std::uint32_t n_blocks = 256u;
   const std::uint32_t eff_v = std::min<std::uint32_t>(V_scan, lm_head.out_dim);
+  const std::uint32_t n_blocks = m5_lm_head_argmax_blocks(eff_v, T, blk_v, blk_i);
   const M5LmHeadArgmaxParamsHost lhp{T, eff_v, lm_head.in_dim, n_blocks};
   if (lm_head.format == kM5GpuLinearGgml) {
     m5_encode_ggml_lm_head_argmax(s, psos, x_buf, x_off, lm_head, blk_v, blk_i, T, eff_v, n_blocks);

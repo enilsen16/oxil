@@ -50,7 +50,7 @@ struct M5DsaParamsHost {
 void ensure_batch_mtp_buffers(Mistral5EngineImpl& eng, std::uint32_t total_T, bool need_logits_buf) {
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t argmax_blocks =
-      std::max<std::size_t>(256u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
+      std::max<std::size_t>(4096u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
   const std::size_t need_av = std::size_t(total_T) * argmax_blocks * sizeof(float);
   const std::size_t need_ai = std::size_t(total_T) * argmax_blocks * sizeof(std::uint32_t);
   if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av ||
