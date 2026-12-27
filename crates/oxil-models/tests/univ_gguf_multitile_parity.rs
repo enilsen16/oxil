@@ -27,7 +27,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let frac = bits & 0x7FFFFF;
+    let frac = bits & 0x007F_FFFF;
     if v == 0.0 {
         return sign;
     }
