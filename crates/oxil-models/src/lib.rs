@@ -65,7 +65,7 @@ pub use mistral5::{
     SplitMix64, TekkenTokenizer, default_m5_hot_pool_bytes, default_m5_max_batch_size,
     discover_mistral5_vision_dir, encode_mistral5_chat, encode_mistral5_chat_multimodal,
     encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
-    is_mistral5_vision_dir, parse_mistral5_completion,
+    is_mistral5_vision_dir, m5_gpu_sample_enabled, parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_vq::{MmapVqTable, VqMode};

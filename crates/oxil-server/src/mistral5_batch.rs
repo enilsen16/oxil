@@ -601,8 +601,6 @@ fn run_worker_loop(
             continue;
         }
 
-        // Shared-weight concurrent MTP fast path (`B = 1..=4`): verifies all `B * L` tokens in ONE
-        // weight pass (`~1.8x-2.3x` faster than `L = 1` batching on M1-M6 with 100% lossless parity!).
         if crate::mistral5_batch_mtp::can_run_batch_mtp(&model, &active) {
             if let Err(err) = crate::mistral5_batch_mtp::run_batch_mtp_step(
                 &model,
@@ -612,15 +610,7 @@ fn run_worker_loop(
                 eos,
                 &mut commit_finished,
             ) {
-                let msg = err.to_string();
-                for st in active.drain(..) {
-                    let _ =
-                        st.job
-                            .event_tx
-                            .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
-                                msg.clone(),
-                            )));
-                }
+                broadcast_batch_err(&mut active, &err);
             }
             active_ctr.store(active.len(), Ordering::Release);
             continue;
@@ -628,40 +618,44 @@ fn run_worker_loop(
         for st in &mut active {
             st.mtp.clear_prefetch();
         }
-
-        // Execute ONE lockstep Direct Metal 4 batched decode step across all `B` active streams!
         let slot_ids: Vec<u32> = active.iter().map(|st| st.slot.slot_id()).collect();
         let in_toks: Vec<u32> = active.iter().map(|st| st.next_input_token).collect();
         let any_sampled = active.iter().any(|st| st.job.sample.temperature > 0.0);
-
+        let use_gpu_sample = any_sampled && oxil_models::m5_gpu_sample_enabled();
         let t_step = Instant::now();
-        let step_res = model.forward_batch_step(&slot_ids, &in_toks, any_sampled, &mut logits_buf);
+        let step_res = if use_gpu_sample {
+            let samples: Vec<_> = active.iter().map(|st| st.job.sample).collect();
+            let mut rngs: Vec<_> = active.iter_mut().map(|st| &mut st.rng).collect();
+            model.forward_batch_step_sampled(&slot_ids, &in_toks, &samples, &mut rngs)
+        } else {
+            model.forward_batch_step(&slot_ids, &in_toks, any_sampled, &mut logits_buf)
+        };
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-
         match step_res {
             Ok(argmax_toks) => apply_batch_step_outputs(
                 &mut active,
                 &argmax_toks,
                 &logits_buf,
-                any_sampled,
+                any_sampled && !use_gpu_sample,
                 vocab,
                 eos,
                 step_ms,
                 &mut commit_finished,
             ),
-            Err(err) => {
-                let msg = err.to_string();
-                for st in active.drain(..) {
-                    let _ =
-                        st.job
-                            .event_tx
-                            .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
-                                msg.clone(),
-                            )));
-                }
-            }
+            Err(err) => broadcast_batch_err(&mut active, &err),
         }
         active_ctr.store(active.len(), Ordering::Release);
+    }
+}
+
+fn broadcast_batch_err(active: &mut Vec<ActiveBatchStream>, err: &ModelError) {
+    let msg = err.to_string();
+    for st in active.drain(..) {
+        let e = match *err {
+            ModelError::GpuStall { secs } => ModelError::GpuStall { secs },
+            _ => ModelError::UnsupportedFormat(msg.clone()),
+        };
+        let _ = st.job.event_tx.send(M5StreamEvent::Error(e));
     }
 }
 

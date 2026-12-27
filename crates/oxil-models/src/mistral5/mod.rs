@@ -69,8 +69,8 @@ pub use hypic::{
     compute_anchor32_hash, plan_hypic_m5_stitches,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
-pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
-pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
+pub use sampling::{M5ThinkBudgetGuard, SplitMix64, m5_gpu_sample_enabled};
+pub(crate) use sampling::{m5_gpu_row_desc, sample_from_logits, verify_sampled_draft};
 pub use span_cache::M5ExactSpanCache;
 pub use tekken::TekkenTokenizer;
 pub use vision::{

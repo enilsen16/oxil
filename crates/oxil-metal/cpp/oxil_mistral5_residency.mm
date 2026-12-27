@@ -183,6 +183,7 @@ void populate_scratch_residency(
   [set removeAllAllocations];
   auto add = [&](id<MTLBuffer> b) { if (b) [set addAllocation:b]; };
   add(eng.tok_id_buf); add(eng.logits_buf);
+  if (eng.sample_arena) { add(eng.sample_arena->private_buf()); add(eng.sample_arena->shared_buf()); }
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
   add(eng.scratch_buf); add(eng.dsa_scores_buf);
   add(eng.staged_experts_buf); add(eng.staged_eptrs_buf);

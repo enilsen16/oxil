@@ -346,6 +346,8 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> argmax_v_buf = nil;      // [4, 256] FP32
   id<MTLBuffer> argmax_i_buf = nil;      // [4, 256] uint32
   id<MTLBuffer> argmax_out_buf = nil;    // [4] uint32
+  // Lazy zero-readback GPU sampling scratch arena (0 B until first `temp > 0` decode step)
+  std::unique_ptr<OxilArena> sample_arena;
 
   // Activation scratch arena (reused across all layers & steps, resized on T change)
   id<MTLBuffer> scratch_buf = nil;
@@ -643,6 +645,8 @@ void m5_encode_argmax(
     std::size_t out_ids_off,
     std::uint32_t T,
     std::uint32_t V);
+
+void m5_ensure_sample_arena(Mistral5EngineImpl& eng, std::uint32_t num_rows);
 
 std::uint32_t m5_lm_head_argmax_blocks(
     std::uint32_t eff_v, std::uint32_t T, id<MTLBuffer> blk_v, id<MTLBuffer> blk_i) noexcept;

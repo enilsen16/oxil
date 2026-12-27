@@ -1,7 +1,9 @@
 #include "oxil_mistral5_runtime.hpp"
 #include "oxil_mistral5_state.hpp"
+#include "oxil_gpu_sampling.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
+#include "oxil-metal/src/ffi_sampling.rs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -51,6 +53,43 @@ struct M5MoeParamsHost {
 
 }  // namespace
 
+void m5_ensure_sample_arena(Mistral5EngineImpl& eng, std::uint32_t num_rows) {
+  const std::uint32_t cap_rows = std::max<std::uint32_t>(num_rows, 4u);
+  const std::uint64_t need_priv = gpu_sampling_scratch_bytes(cap_rows, eng.vocab_size);
+  const std::uint64_t need_sh =
+      512ULL + ((std::uint64_t(cap_rows) * sizeof(GpuSampleRowDesc) + 255ULL) & ~255ULL) + 4096ULL;
+  if (eng.sample_arena && eng.sample_arena->private_capacity() >= need_priv &&
+      eng.sample_arena->shared_capacity() >= need_sh) {
+    return;
+  }
+  if (eng.sample_arena && OxilContext::instance().m4_poisoned()) {
+    OxilContext::instance().retire_owned(std::shared_ptr<OxilArena>(std::move(eng.sample_arena)));
+  }
+  eng.sample_arena =
+      std::make_unique<OxilArena>(OxilContext::instance().device(), need_priv, need_sh);
+#if OXIL_HAS_METAL32_SDK
+  eng.engine_res_dirty = true;
+#endif
+}
+
+static void convert_m5_sample_rows(
+    rust::Slice<const GpuSampleRowDescFfi> src,
+    std::vector<GpuSampleRowDesc>& dst) {
+  dst.resize(src.size());
+  for (std::size_t r = 0u; r < src.size(); ++r) {
+    const auto& s = src[r];
+    auto& d = dst[r];
+    d = GpuSampleRowDesc{};
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask;
+    d.mask_row_idx = s.mask_row_idx;
+    for (int i = 0; i < 4; ++i) d.exclude_eos[i] = s.exclude_eos[i];
+  }
+}
+
 M5StepOut m5_forward_core(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> tokens,
@@ -63,7 +102,9 @@ M5StepOut m5_forward_core(
     bool save_spec_snapshots,
     bool sync_mtp_prefill,
     bool skip_lm_head,
-    rust::Slice<float> out_logits) {
+    rust::Slice<float> out_logits,
+    const GpuSampleRowDesc* sample_rows = nullptr,
+    GpuSampleEvalOut* sample_out = nullptr) {
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -139,12 +180,15 @@ M5StepOut m5_forward_core(
     id<MTLBuffer> sc = eng->scratch_buf;
     const bool score_all = (T <= 4u) && (save_spec_snapshots || copy_all_logits);
     const std::uint32_t T_lm = score_all ? T : 1u;
+    const bool gpu_sample = (sample_rows != nullptr && sample_out != nullptr && !skip_lm_head);
+    if (gpu_sample) m5_ensure_sample_arena(*eng, T_lm);
 
     const bool need_logits_buf =
-        (copy_last_logits || copy_all_logits) && !out_logits.empty();
+        gpu_sample || ((copy_last_logits || copy_all_logits) && !out_logits.empty());
     // Sampled MTP verify (`copy_all_logits && save_spec_snapshots`) consumes `out_logits` directly
     // on CPU and never reads `argmax_tokens` -> skip redundant 4.2 MB argmax scan + 2 barriers!
-    const bool skip_argmax = need_logits_buf && copy_all_logits && save_spec_snapshots;
+    const bool skip_argmax =
+        gpu_sample || (need_logits_buf && copy_all_logits && save_spec_snapshots);
 
     for (std::size_t si = 0u; si < eng->stages.size(); ++si) {
       const auto& st = eng->stages[si];
@@ -395,7 +439,23 @@ M5StepOut m5_forward_core(
                 T_lm, eng->vocab_size);
           } else {
             m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
-            if (!skip_argmax) {
+            if (gpu_sample) {
+              s.barrier();
+              eng->sample_arena->reset_scratch();
+              GpuSampleInputs gs_in{};
+              gs_in.logits = OxilArena::wrap(
+                  eng->logits_buf, 0u, std::uint64_t(T_lm) * eng->vocab_size * sizeof(float));
+              gs_in.num_rows = T_lm;
+              gs_in.vocab_size = eng->vocab_size;
+              gs_in.logits_stride = eng->vocab_size;
+              gs_in.logits_dtype = kGpuSampleDtypeF32;
+              gs_in.rows = sample_rows;
+              GpuSampleOutputs gs_out{
+                  eng->sample_arena->shared_ref(0u, std::uint64_t(T_lm) * sizeof(std::uint32_t)),
+                  eng->sample_arena->shared_ref(256u, std::uint64_t(T_lm) * sizeof(std::uint32_t))};
+              sample_out->skipped_large_passes =
+                  encode_gpu_sampling(s, *eng->sample_arena, 512u, gs_in, gs_out);
+            } else if (!skip_argmax) {
               s.barrier();
               m5_encode_argmax(
                   s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
@@ -508,7 +568,20 @@ M5StepOut m5_forward_core(
     rust::Vec<std::uint32_t> argmax_out;
     if (!skip_lm_head) {
       bool saw_high = false;
-      if (!skip_argmax) {
+      if (gpu_sample) {
+        const auto* stoks = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(0u));
+        const auto* saccs = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(256u));
+        sample_out->tokens.clear();
+        sample_out->accepted.clear();
+        sample_out->tokens.reserve(T_lm);
+        sample_out->accepted.reserve(T_lm);
+        sample_out->used_metal4 = eng->stream->using_metal4();
+        for (std::uint32_t i = 0u; i < T_lm; ++i) {
+          sample_out->tokens.push_back(stoks[i]);
+          sample_out->accepted.push_back(saccs[i]);
+          if (stoks[i] >= 65536u) saw_high = true;
+        }
+      } else if (!skip_argmax) {
         argmax_out.reserve(T_lm);
         const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
         for (std::uint32_t i = 0u; i < T_lm; ++i) {
@@ -590,6 +663,29 @@ std::uint32_t oxil_metal_m5_forward_mm(
       m > 0u ? mm_embeds_bf16.data() : nullptr, m, mm_embeds_bf16.size(),
       copy_last_logits, false, false, sync_mtp_prefill, false, out_logits);
   return out.argmax_tokens.empty() ? 0u : out.argmax_tokens.back();
+}
+
+GpuSampleEvalOut oxil_metal_m5_forward_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool save_spec_snapshots,
+    bool sync_mtp_prefill,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows) {
+  const std::uint32_t expected_rows = save_spec_snapshots
+      ? static_cast<std::uint32_t>(tokens.size())
+      : 1u;
+  if (sample_rows.size() != expected_rows) {
+    throw std::runtime_error("oxil-metal m5: forward_sampled row count mismatch");
+  }
+  std::vector<GpuSampleRowDesc> host_rows;
+  convert_m5_sample_rows(sample_rows, host_rows);
+  GpuSampleEvalOut out{};
+  rust::Slice<float> empty_logits;
+  (void)m5_forward_core(
+      handle, tokens, nullptr, nullptr, 0u, 0u, false, false,
+      save_spec_snapshots, sync_mtp_prefill, false, empty_logits,
+      host_rows.data(), &out);
+  return out;
 }
 
 }  // namespace oxil::metal

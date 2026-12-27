@@ -1,5 +1,8 @@
 #include "oxil_mistral5_runtime.hpp"
 #include "oxil_mistral5_state.hpp"
+#include "oxil_gpu_sampling.hpp"
+
+#include "oxil-metal/src/ffi_sampling.rs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -334,12 +337,14 @@ void encode_dsa_batch_block(
 
 }  // namespace
 
-rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
+rust::Vec<std::uint32_t> m5_forward_batch_core(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> slot_ids,
     rust::Slice<const std::uint32_t> tokens,
     bool copy_logits,
-    rust::Slice<float> out_logits) {
+    rust::Slice<float> out_logits,
+    const GpuSampleRowDesc* sample_rows,
+    GpuSampleEvalOut* sample_out) {
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -362,10 +367,12 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
       max_total_kv = std::max<std::uint32_t>(max_total_kv, sl.kv_pos + 1u);
     }
 
-    const bool need_logits_buf = copy_logits && !out_logits.empty();
+    const bool gpu_sample = (sample_rows != nullptr && sample_out != nullptr);
+    const bool need_logits_buf = gpu_sample || (copy_logits && !out_logits.empty());
     M5ScratchLayout L{};
     m5_ensure_exact_scratch(*eng, B, max_total_kv, L, true);
     ensure_batch_buffers(*eng, B, need_logits_buf);
+    if (gpu_sample) m5_ensure_sample_arena(*eng, B);
 
     // Populate per-layer GPU address tables for batched GDP conv_state & ssm_state ONCE on CPU.
     auto* conv_tbl = static_cast<std::uint64_t*>(eng->batch_gdp_conv_ptrs_buf.contents);
@@ -551,9 +558,26 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
               s, psos, sc, L.final_h, eng->lm_head, eng->logits_buf, 0u,
               B, false, true, eng->relu2_clamp);
           s.barrier();
-          m5_encode_argmax(
-              s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-              eng->argmax_out_buf, 0u, B, eng->vocab_size);
+          if (gpu_sample) {
+            eng->sample_arena->reset_scratch();
+            GpuSampleInputs gs_in{};
+            gs_in.logits = OxilArena::wrap(
+                eng->logits_buf, 0u, std::uint64_t(B) * eng->vocab_size * sizeof(float));
+            gs_in.num_rows = B;
+            gs_in.vocab_size = eng->vocab_size;
+            gs_in.logits_stride = eng->vocab_size;
+            gs_in.logits_dtype = kGpuSampleDtypeF32;
+            gs_in.rows = sample_rows;
+            GpuSampleOutputs gs_out{
+                eng->sample_arena->shared_ref(0u, std::uint64_t(B) * sizeof(std::uint32_t)),
+                eng->sample_arena->shared_ref(256u, std::uint64_t(B) * sizeof(std::uint32_t))};
+            sample_out->skipped_large_passes =
+                encode_gpu_sampling(s, *eng->sample_arena, 512u, gs_in, gs_out);
+          } else {
+            m5_encode_argmax(
+                s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
+                eng->argmax_out_buf, 0u, B, eng->vocab_size);
+          }
         }
       }
 
@@ -571,6 +595,20 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
     }
 
     rust::Vec<std::uint32_t> argmax_out;
+    if (gpu_sample) {
+      const auto* stoks = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(0u));
+      const auto* saccs = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(256u));
+      sample_out->tokens.clear();
+      sample_out->accepted.clear();
+      sample_out->tokens.reserve(B);
+      sample_out->accepted.reserve(B);
+      sample_out->used_metal4 = eng->stream->using_metal4();
+      for (std::uint32_t r = 0u; r < B; ++r) {
+        sample_out->tokens.push_back(stoks[r]);
+        sample_out->accepted.push_back(saccs[r]);
+      }
+      return argmax_out;
+    }
     argmax_out.reserve(B);
     const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
     for (std::uint32_t r = 0u; r < B; ++r) {
@@ -584,6 +622,43 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
     }
     return argmax_out;
   }
+}
+
+rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    bool copy_logits,
+    rust::Slice<float> out_logits) {
+  return m5_forward_batch_core(
+      handle, slot_ids, tokens, copy_logits, out_logits, nullptr, nullptr);
+}
+
+GpuSampleEvalOut oxil_metal_m5_forward_batch_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows) {
+  if (sample_rows.size() != slot_ids.size()) {
+    throw std::runtime_error("oxil-metal m5: forward_batch_sampled row count mismatch");
+  }
+  std::vector<GpuSampleRowDesc> host_rows(sample_rows.size());
+  for (std::size_t r = 0u; r < sample_rows.size(); ++r) {
+    const auto& s = sample_rows[r];
+    auto& d = host_rows[r];
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask;
+    d.mask_row_idx = s.mask_row_idx;
+    for (int i = 0; i < 4; ++i) d.exclude_eos[i] = s.exclude_eos[i];
+  }
+  GpuSampleEvalOut out{};
+  rust::Slice<float> empty_logits;
+  (void)m5_forward_batch_core(
+      handle, slot_ids, tokens, false, empty_logits, host_rows.data(), &out);
+  return out;
 }
 
 float oxil_metal_m5_verify_batch_kernels() {

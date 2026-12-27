@@ -1,7 +1,8 @@
 //! Safe Rust wrapper over the pure Direct Metal 4 Mistral 5 (`NemoChonk`) execution engine.
 
-use crate::{MetalError, ffi::raw, ffi_m5::raw_m5};
+use crate::{MetalError, ffi::raw, ffi_m5::raw_m5, ffi_sampling};
 
+pub use ffi_sampling::{GpuSampleEvalOut, GpuSampleRowDescFfi};
 pub use raw::{
     M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc,
     M5MemStats, M5MtpDesc, M5StepOut, M5TensorRef,
@@ -258,6 +259,43 @@ impl Mistral5MetalEngine {
             copy_logits,
             out_logits,
         )?)
+    }
+
+    /// Runs a zero-readback GPU-sampled forward pass (`1` row for solo, `1..=4` rows for MTP verify
+    /// with exact Leviathan speculative acceptance). Eliminates `1-4 MB` FP32 logits readback and
+    /// CPU 262K softmax/sort.
+    pub fn forward_sampled(
+        &self,
+        tokens: &[u32],
+        save_spec_snapshots: bool,
+        sync_mtp_prefill: bool,
+        sample_rows: &[GpuSampleRowDescFfi],
+    ) -> Result<GpuSampleEvalOut, MetalError> {
+        Ok(ffi_sampling::raw_sampling::oxil_metal_m5_forward_sampled(
+            self.handle,
+            tokens,
+            save_spec_snapshots,
+            sync_mtp_prefill,
+            sample_rows,
+        )?)
+    }
+
+    /// Executes one zero-readback GPU-sampled continuous-batching decode step across `B` (`1..=32`)
+    /// isolated slots (supports heterogeneous greedy + sampled rows in one pass).
+    pub fn forward_batch_sampled(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        sample_rows: &[GpuSampleRowDescFfi],
+    ) -> Result<GpuSampleEvalOut, MetalError> {
+        Ok(
+            ffi_sampling::raw_sampling::oxil_metal_m5_forward_batch_sampled(
+                self.handle,
+                slot_ids,
+                tokens,
+                sample_rows,
+            )?,
+        )
     }
 
     /// Executes one shared-weight speculative MTP verify step across `B` (`1..=4`) isolated slots x
