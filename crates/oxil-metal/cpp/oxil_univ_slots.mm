@@ -252,7 +252,6 @@ void UnivEngineImpl::attach_residency_on(
   if (sample_pen_buf) eng_bufs.push_back(sample_pen_buf);
   if (sample_mask_buf) eng_bufs.push_back(sample_mask_buf);
   if (ggml_tile_w_buf) eng_bufs.push_back(ggml_tile_w_buf);
-  if (ggml_tile_y_buf) eng_bufs.push_back(ggml_tile_y_buf);
   if (dflash.enabled) {
     if (dflash.tap_buf) eng_bufs.push_back(dflash.tap_buf);
     if (dflash.ahead_hidden_buf) eng_bufs.push_back(dflash.ahead_hidden_buf);

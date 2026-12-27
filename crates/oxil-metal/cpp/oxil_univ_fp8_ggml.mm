@@ -6,7 +6,6 @@
 #include "oxil_univ_runtime.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
-#include "shaders/ggml/ggml_tile.hpp"
 #include "shaders/univ_ggml_embed.hpp"
 
 #include <algorithm>
@@ -14,7 +13,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <dispatch/dispatch.h>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +21,6 @@ namespace oxil::metal {
 namespace {
 
 constexpr std::size_t kUnivGgmlTileWBytes = 24ULL << 20;  // 24 MiB reusable BF16 weight tile
-constexpr std::size_t kUnivGgmlTileYBytes = 16ULL << 20;  // 16 MiB reusable tile output
 
 struct UnivGgmlLinearParamsHost {
   std::uint32_t T, N, K, ggml_type, apply_relu2, out_f32;
@@ -32,10 +29,6 @@ struct UnivGgmlLinearParamsHost {
 
 struct UnivGgmlDequantTileParamsHost {
   std::uint32_t row_start, n_rows, K, ggml_type;
-};
-
-struct UnivGgmlScatterColsParamsHost {
-  std::uint32_t T, n_tile, n_total, col_start, is_f32, pad0;
 };
 
 struct UnivGgmlEmbedParamsHost {
@@ -98,17 +91,6 @@ inline float load_fp8_scale(const void* base, std::size_t idx, std::uint32_t dty
   return oxil_half_to_f32_cpu(u, dtype == 1u);
 }
 
-id<MTLComputePipelineState> univ_ggml_scatter_cols_pso() {
-  static std::mutex mu;
-  static id<MTLComputePipelineState> cached = nil;
-  std::lock_guard<std::mutex> lk(mu);
-  if (cached != nil) return cached;
-  const std::string tile_src = build_ggml_tile_source(8);
-  cached = OxilContext::instance().get_pipeline(
-      "ggml_scatter_cols_v2", tile_src.c_str(), "oxil_ggml_scatter_cols", 31u);
-  return cached;
-}
-
 bool univ_ggml_fused_gemm_disabled() noexcept {
   static const bool disabled = []() {
     const char* v = std::getenv("OXIL_GGML_FUSED_GEMM");
@@ -127,14 +109,6 @@ void univ_ensure_ggml_tile_buffers(UnivEngineImpl& eng, id<MTLDevice> dev) {
       throw std::runtime_error("oxil-metal univ: 24 MiB GGML BF16 tile buffer alloc failed");
     }
     eng.owned_bufs.push_back(eng.ggml_tile_w_buf);
-  }
-  if (!eng.ggml_tile_y_buf) {
-    eng.ggml_tile_y_buf = [dev newBufferWithLength:kUnivGgmlTileYBytes
-                                           options:MTLResourceStorageModeShared];
-    if (!eng.ggml_tile_y_buf) {
-      throw std::runtime_error("oxil-metal univ: 16 MiB GGML output tile buffer alloc failed");
-    }
-    eng.owned_bufs.push_back(eng.ggml_tile_y_buf);
   }
 }
 
@@ -289,7 +263,6 @@ UnivGpuLinear finish_univ_ggml_linear(
   out.ggml_type = d.ggml_type;
   out.w = w_ref;
   out.s = OxilArena::wrap(eng.ggml_tile_w_buf, 0u, kUnivGgmlTileWBytes);
-  out.b = OxilArena::wrap(eng.ggml_tile_y_buf, 0u, kUnivGgmlTileYBytes);
   return out;
 }
 
@@ -367,9 +340,10 @@ void encode_univ_ggml_linear(
     return;
   }
 
+  const std::size_t bf16_row_b = std::size_t(lin.cols) * 2u;
   const bool use_tile_gemm =
       (m >= 16u) && (lin.rows >= 64u) && ((lin.cols % 64u) == 0u) &&
-      (lin.s.mtl_buf != 0u) && (lin.b.mtl_buf != 0u);
+      (lin.s.mtl_buf != 0u) && (kUnivGgmlTileWBytes >= bf16_row_b * 64u);
   if (!use_tile_gemm) {
     const UnivGgmlLinearParamsHost gp{m, lin.rows, lin.cols, gt, 0u, 0u, 0.0f, 0.0f};
     if (m == 1u) {
@@ -401,12 +375,8 @@ void encode_univ_ggml_linear(
     return;
   }
 
-  const std::size_t bf16_row_b = std::size_t(lin.cols) * 2u;
   const std::uint32_t max_rows_w = static_cast<std::uint32_t>(kUnivGgmlTileWBytes / bf16_row_b);
-  const std::uint32_t max_rows_y =
-      static_cast<std::uint32_t>(kUnivGgmlTileYBytes / (std::size_t(m) * 2u));
-  const std::uint32_t max_tile_raw = std::min<std::uint32_t>(max_rows_w, max_rows_y);
-  const std::uint32_t max_tile = std::max<std::uint32_t>(64u, max_tile_raw & ~63u);
+  const std::uint32_t max_tile = std::max<std::uint32_t>(64u, max_rows_w & ~63u);
 
   if (lin.rows <= max_rows_w) {
     const UnivGgmlDequantTileParamsHost dp{0u, lin.rows, lin.cols, gt};
@@ -423,7 +393,23 @@ void encode_univ_ggml_linear(
     return;
   }
 
-  id<MTLComputePipelineState> scatter_pso = univ_ggml_scatter_cols_pso();
+  const BufRef* px = prescaled_x;
+  const BufRef* pu = prescaled_unscale;
+  BufRef local_xm{};
+  BufRef local_xu{};
+  if (!OxilContext::instance().caps().has_metal32_bfloat &&
+      (px == nullptr || pu == nullptr)) {
+    const std::uint32_t m_pad = (m + 7u) & ~7u;
+    local_xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * lin.cols * 2ULL);
+    local_xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
+    encode_prescale_x(stream, x, local_xm, local_xu, m, lin.cols, false);
+    stream.barrier();
+    px = &local_xm;
+    pu = &local_xu;
+  }
+
+  // Write each dequantized weight tile directly into `y[:, r0..r0+n_tile]` via `y_stride/y_col_off`
+  // (zero 16 MiB temp output buffer, zero `oxil_ggml_scatter_cols` copy pass + barrier).
   for (std::uint32_t r0 = 0u; r0 < lin.rows; r0 += max_tile) {
     const std::uint32_t n_tile = std::min<std::uint32_t>(max_tile, lin.rows - r0);
     const UnivGgmlDequantTileParamsHost dp{r0, n_tile, lin.cols, gt};
@@ -435,15 +421,7 @@ void encode_univ_ggml_linear(
     stream.barrier();
 
     encode_dense_bf16_auto(
-        stream, arena, x, lin.s, lin.b, m, n_tile, lin.cols, prescaled_x, prescaled_unscale, 0u);
-    stream.barrier();
-
-    const UnivGgmlScatterColsParamsHost sp{m, n_tile, lin.rows, r0, 0u, 0u};
-    stream.set_pipeline(scatter_pso);
-    stream.set_buffer(lin.b, 0u);
-    stream.set_buffer(y, 1u);
-    stream.set_bytes(&sp, sizeof(sp), 2u);
-    stream.dispatch(MTLSizeMake((n_tile + 255u) / 256u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+        stream, arena, x, lin.s, y, m, n_tile, lin.cols, px, pu, 0u, lin.rows, r0);
     stream.barrier();
   }
 }

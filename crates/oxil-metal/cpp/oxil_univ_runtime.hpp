@@ -326,7 +326,7 @@ struct UnivEngineImpl {
   id<MTLBuffer> tok_ids_buf = nil, logits_bf16_buf = nil, logits_f32_buf = nil;
   std::uint32_t tok_ids_cap = 0, logits_cap_rows = 0;
   id<MTLBuffer> sample_pen_buf = nil, sample_mask_buf = nil;
-  id<MTLBuffer> ggml_tile_w_buf = nil, ggml_tile_y_buf = nil;
+  id<MTLBuffer> ggml_tile_w_buf = nil;
 
   UnivSessionSlot& active_slot();
   UnivSessionSlot& require_slot(std::uint32_t slot_id);

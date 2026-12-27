@@ -277,7 +277,7 @@ UnivEngineImpl::~UnivEngineImpl() {
     dflash.tap_buf = nil; dflash.ahead_hidden_buf = nil; dflash.ahead_state_buf = nil;
     dflash.accept_res_buf = nil; attn_partial_out = nil; attn_partial_m = nil; attn_partial_l = nil;
     batch_lanes_buf = nil; tok_ids_buf = nil; logits_bf16_buf = nil; logits_f32_buf = nil;
-    sample_pen_buf = nil; sample_mask_buf = nil; ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_bufs.clear();
+    sample_pen_buf = nil; sample_mask_buf = nil; ggml_tile_w_buf = nil; owned_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear(); sh.straddle_bufs.clear();
       if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) { ::munmap(sh.mmap_ptr, sh.mmap_len); sh.mmap_ptr = nullptr; }
