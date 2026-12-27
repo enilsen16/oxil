@@ -225,7 +225,9 @@ final class NotchContentView: NSView {
                 prefillLipFill.frame = CGRect(x: 0, y: 0, width: prefillLipTrack.bounds.width * CGFloat(r), height: 1.5)
             }
         } else if s.activity == .decoding, let live = s.liveDecodeTokS {
-            rightMetricLbl.stringValue = String(format: "%.1f t/s", live)
+            rightMetricLbl.stringValue = live >= 100.0
+                ? String(format: "%.0f t/s", live)
+                : String(format: "%.1f t/s", live)
             rightMetricLbl.textColor = OxilDS.paper
             batchBadge.isHidden = s.activeRequests <= 1
             batchBadge.stringValue = "B\(s.activeRequests)"
@@ -512,15 +514,16 @@ final class NotchContentView: NSView {
         )
 
         let rightX = closedR.width / 2 + centerGap / 2
-        let badgeW: CGFloat = batchBadge.isHidden ? 0 : 21
+        let badgeW: CGFloat = batchBadge.isHidden ? 0 : (batchBadge.stringValue.count > 2 ? 22 : 18)
         if !batchBadge.isHidden {
             let bh = max(13, batchBadge.intrinsicContentSize.height + 1)
-            batchBadge.frame = CGRect(x: rightX + 2, y: round(midY - bh / 2), width: badgeW, height: bh)
+            batchBadge.frame = CGRect(x: rightX + 1, y: round(midY - bh / 2), width: badgeW, height: bh)
         }
+        let rightPad: CGFloat = batchBadge.isHidden ? 10 : 7
         rightMetricLbl.frame = CGRect(
-            x: rightX + badgeW + (badgeW > 0 ? 3 : 2),
+            x: rightX + badgeW + 2,
             y: round(midY - rightH / 2),
-            width: max(10, sideW - badgeW - 12),
+            width: max(10, sideW - badgeW - rightPad),
             height: rightH
         )
         prefillLipTrack.frame = CGRect(
