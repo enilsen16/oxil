@@ -10,7 +10,9 @@ use oxil_models::{
     Qwen4Cache, Qwen4Tokenizer, apply_preserve_thinking, collect_message_media,
 };
 
-use crate::batch_hot::{BatchHotMeta, build_batched_slot_cache_state, start_batched_text_driver};
+use crate::batch_hot::{
+    BatchHotMeta, build_batched_slot_cache_state, start_batched_text_driver, with_scoped_ssd_gate,
+};
 use crate::emitter::StreamEmitter;
 use crate::grammar::{ConstrainedDecoder, ThinkStep};
 use crate::media_cache::{PreparedMultimodal, prepare_multimodal_inputs, run_multimodal_prefill};
@@ -268,7 +270,12 @@ pub(crate) fn step_inflight_prefill(
     let t_step = Instant::now();
     let done = match &mut prefill.driver {
         PrefillDriverKind::Text(driver) => {
-            let step = driver.step(&rt.model, &rt.backend, &mut rt.store, sub_chunk_budget)?;
+            let step = with_scoped_ssd_gate(
+                &mut rt.store,
+                prefill.flat_tokens.len(),
+                prefill.hot_meta.parked_hot,
+                |store| driver.step(&rt.model, &rt.backend, store, sub_chunk_budget),
+            )?;
             if step.is_none() {
                 check_mid_prefill_pressure(rt)?;
             }

@@ -455,6 +455,7 @@ impl ChunkedPrefillDriver {
                 let t_hyd = Instant::now();
                 let ssd_hydrated_chunks = store.hydrate_for_plan(backend, &plan)?;
                 let ssd_hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
+                let writes_before = store.ssd_chunk_writes();
                 let chunk_refs: Vec<&[TokenId]> = self.chunks.iter().map(Vec::as_slice).collect();
                 let (final_hidden, cache, report) = model.prefill_with_hypic_hidden(
                     backend,
@@ -471,6 +472,9 @@ impl ChunkedPrefillDriver {
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 }
+                let ssd_recorded_chunks =
+                    usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                        .unwrap_or(0);
                 backend.clear_cache();
                 let logits = finish_last_logits(model, backend, &final_hidden)?;
                 let cache_mode = if report.stitched_tokens > 0 {
@@ -485,7 +489,7 @@ impl ChunkedPrefillDriver {
                     cache,
                     report,
                     ssd_hydrated_chunks,
-                    ssd_recorded_chunks: 0,
+                    ssd_recorded_chunks,
                     ssd_hydrate_ms,
                     cache_mode,
                 }))
@@ -509,6 +513,7 @@ impl ChunkedPrefillDriver {
                 skip_cache_chunk,
                 hot_mode,
             } => {
+                let writes_before = store.ssd_chunk_writes();
                 let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
                 let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
                 let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
@@ -674,13 +679,15 @@ impl ChunkedPrefillDriver {
                                 ple_token_history_end,
                             },
                         };
-                        let boundary = PrefixBoundarySnapshot::referencing_chunk(
-                            chain_hash,
-                            running_tokens,
-                            content_hash,
-                        );
-                        store.insert_chunk_checked(entry, Some(boundary))?;
-                        ssd_recorded_chunks += 1;
+                        let can_chain = chunk_idx == 0 || store.has_chain(hashes[chunk_idx - 1].1);
+                        let boundary = can_chain.then(|| {
+                            PrefixBoundarySnapshot::referencing_chunk(
+                                chain_hash,
+                                running_tokens,
+                                content_hash,
+                            )
+                        });
+                        store.insert_chunk_checked(entry, boundary)?;
                         if store.has_ssd_tier() {
                             let _ = store.evict_ram_to_budget(hypic_ram_budget);
                         } else {
@@ -703,6 +710,9 @@ impl ChunkedPrefillDriver {
                     } else {
                         let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                     }
+                    ssd_recorded_chunks +=
+                        usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                            .unwrap_or(0);
                     if report.recomputed_tokens >= 1_024 || step_cap <= 1_024 {
                         backend.clear_cache();
                     }
@@ -722,6 +732,10 @@ impl ChunkedPrefillDriver {
                         cache_mode,
                     }));
                 }
+
+                ssd_recorded_chunks +=
+                    usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                        .unwrap_or(0);
 
                 if tight_ws || step_cap <= 1_024 || (sub_idx > 0 && sub_idx.is_multiple_of(4)) {
                     backend.clear_cache();

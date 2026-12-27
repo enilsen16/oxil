@@ -42,6 +42,21 @@ impl Default for BatchHotMeta {
     }
 }
 
+/// Runs `f` with `store`'s per-request SSD admission gate bound to `(prompt_tokens, !parked_side)`
+/// and always restores `set_ssd_record_allowed(true)` on exit (even if `f` returns `Err`).
+pub(crate) fn with_scoped_ssd_gate<T>(
+    store: &mut oxil_kv::HypicStore,
+    prompt_tokens: usize,
+    parked_side: bool,
+    f: impl FnOnce(&mut oxil_kv::HypicStore) -> T,
+) -> T {
+    store.begin_request(prompt_tokens);
+    store.set_ssd_record_allowed(!parked_side);
+    let out = f(store);
+    store.set_ssd_record_allowed(true);
+    out
+}
+
 /// Attempts to check out a live or checkpoint-rewound `HotSession` from `rt.hot_pool` for a
 /// batched text request, returning a resumable [`ChunkedPrefillDriver`] positioned at `matched`
 /// plus preserved [`DFlashKvRing`] and telemetry metadata. Falls back cleanly to standard
@@ -60,18 +75,21 @@ pub(crate) fn start_batched_text_driver(
             let hot = rt.hot_pool.take_slot(slot_idx);
             let matched = hot.live_tokens.len();
             if matched > 0 && matched < flat_tokens.len() && hot.cache.offset() == matched {
-                let driver = ChunkedPrefillDriver::start_from_hot_cache(
-                    &rt.model,
-                    &rt.backend,
-                    &rt.cache_namespace,
-                    chunks,
-                    matched,
-                    hot.cache,
-                    &mut rt.store,
-                    rt.kv_mode,
-                    max_tokens,
-                    "hot_live",
-                )?;
+                let driver =
+                    with_scoped_ssd_gate(&mut rt.store, flat_tokens.len(), false, |store| {
+                        ChunkedPrefillDriver::start_from_hot_cache(
+                            &rt.model,
+                            &rt.backend,
+                            &rt.cache_namespace,
+                            chunks,
+                            matched,
+                            hot.cache,
+                            store,
+                            rt.kv_mode,
+                            max_tokens,
+                            "hot_live",
+                        )
+                    })?;
                 return Ok((
                     driver,
                     BatchHotMeta {
@@ -103,18 +121,21 @@ pub(crate) fn start_batched_text_driver(
                 ring.restore(df_snap);
             }
             if matched > 0 && matched < flat_tokens.len() && hot.cache.offset() == matched {
-                let driver = ChunkedPrefillDriver::start_from_hot_cache(
-                    &rt.model,
-                    &rt.backend,
-                    &rt.cache_namespace,
-                    chunks,
-                    matched,
-                    hot.cache,
-                    &mut rt.store,
-                    rt.kv_mode,
-                    max_tokens,
-                    "hot_rewind",
-                )?;
+                let driver =
+                    with_scoped_ssd_gate(&mut rt.store, flat_tokens.len(), false, |store| {
+                        ChunkedPrefillDriver::start_from_hot_cache(
+                            &rt.model,
+                            &rt.backend,
+                            &rt.cache_namespace,
+                            chunks,
+                            matched,
+                            hot.cache,
+                            store,
+                            rt.kv_mode,
+                            max_tokens,
+                            "hot_rewind",
+                        )
+                    })?;
                 return Ok((
                     driver,
                     BatchHotMeta {
@@ -144,16 +165,18 @@ pub(crate) fn start_batched_text_driver(
                     rt.backend.clear_cache();
                 }
             }
-            rt.store.set_ssd_record_allowed(!parked_side);
-            let driver = ChunkedPrefillDriver::start(
-                &rt.model,
-                &rt.backend,
-                &rt.cache_namespace,
-                chunks,
-                &mut rt.store,
-                rt.kv_mode,
-                max_tokens,
-            )?;
+            let driver =
+                with_scoped_ssd_gate(&mut rt.store, flat_tokens.len(), parked_side, |store| {
+                    ChunkedPrefillDriver::start(
+                        &rt.model,
+                        &rt.backend,
+                        &rt.cache_namespace,
+                        chunks,
+                        store,
+                        rt.kv_mode,
+                        max_tokens,
+                    )
+                })?;
             return Ok((
                 driver,
                 BatchHotMeta {
@@ -168,15 +191,17 @@ pub(crate) fn start_batched_text_driver(
         }
     }
 
-    let driver = ChunkedPrefillDriver::start(
-        &rt.model,
-        &rt.backend,
-        &rt.cache_namespace,
-        chunks,
-        &mut rt.store,
-        rt.kv_mode,
-        max_tokens,
-    )?;
+    let driver = with_scoped_ssd_gate(&mut rt.store, flat_tokens.len(), false, |store| {
+        ChunkedPrefillDriver::start(
+            &rt.model,
+            &rt.backend,
+            &rt.cache_namespace,
+            chunks,
+            store,
+            rt.kv_mode,
+            max_tokens,
+        )
+    })?;
     Ok((driver, BatchHotMeta::default()))
 }
 
@@ -246,7 +271,9 @@ pub(crate) const fn decode_first_prefill_budget(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_first_prefill_budget;
+    use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig, SsdWriteConfig, SsdWritePolicy};
+
+    use super::{decode_first_prefill_budget, with_scoped_ssd_gate};
 
     #[test]
     fn decode_first_budget_tapers_with_context_only_when_peers_are_decoding() {
@@ -261,5 +288,43 @@ mod tests {
         assert_eq!(decode_first_prefill_budget(1_024, 3, 100_000), 128);
         // Never exceeds tight-memory base budget.
         assert_eq!(decode_first_prefill_budget(512, 2, 2_000), 512);
+    }
+
+    #[test]
+    fn scoped_ssd_gate_isolates_interleaved_parked_and_long_requests()
+    -> Result<(), oxil_kv::KvError> {
+        let dir =
+            std::env::temp_dir().join(format!("oxil_batch_hot_ssd_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store =
+            HypicStore::open_tiered(PlannerConfig::default(), DriftGuardConfig::default(), &dir)?;
+        store.set_write_config(SsdWriteConfig {
+            policy: SsdWritePolicy::Always,
+            ..SsdWriteConfig::default()
+        });
+
+        // Interleaved parked side-call (even if it errors!) must forbid SSD during its scope
+        // and restore `record_allowed = true` immediately on exit.
+        let side_res: Result<(), ()> = with_scoped_ssd_gate(&mut store, 24_000, true, |s| {
+            assert!(!s.records_to_ssd(), "parked side call must not admit SSD");
+            Err(())
+        });
+        assert!(side_res.is_err());
+
+        // Short prompt (< 16K) interleaved between sub-chunks must not admit SSD...
+        with_scoped_ssd_gate(&mut store, 2_048, false, |s| {
+            assert!(!s.records_to_ssd(), "short prompt below threshold");
+        });
+
+        // ...while the concurrent long prompt (>= 16K) keeps full SSD admission on every step!
+        with_scoped_ssd_gate(&mut store, 24_000, false, |s| {
+            assert!(
+                s.records_to_ssd(),
+                "long prompt must retain SSD admission after interleaved parked/short peers"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

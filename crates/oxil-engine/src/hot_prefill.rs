@@ -262,7 +262,7 @@ pub(crate) fn run_adaptive_prefill(
                 retry_after_secs: memory_guard.retry_after_secs(),
             }
         }
-        other => EngineError::Model(other),
+        other => EngineError::from(other),
     })?;
     if !store.has_ssd_tier() {
         let pure_cap = pure_ram_hypic_cap_bytes(backend.recommended_working_set_bytes().as_bytes());
