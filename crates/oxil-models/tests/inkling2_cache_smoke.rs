@@ -78,3 +78,54 @@ fn snapshot_restore_matches_continuation() -> Result<(), Box<dyn std::error::Err
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the local Inkling 2 Mini checkpoint and a long sliding-window run"]
+fn sliding_snapshot_restore_preserves_ring_cache() -> Result<(), Box<dyn std::error::Error>> {
+    let model = Inkling2Model::load(&model_dir())?;
+    let window = model.config().sliding_window_size;
+    assert!(
+        window > 0,
+        "Inkling configuration must define a sliding window"
+    );
+
+    // Cross the rollover boundary before taking the snapshot. This exercises the
+    // append-capable cache while its physical storage is in ring order.
+    let prompt = vec![199_998_u32; window + 2];
+    let mut cache = model.new_cache()?;
+    let _ = model.forward_hidden_ids(&prompt, &mut cache)?;
+    let snapshot = cache.snapshot();
+    let sliding_visit = model
+        .config()
+        .layer_schedule()
+        .iter()
+        .position(|(layer, _)| model.config().layer_is_sliding(*layer))
+        .ok_or("model has no sliding visit")?;
+    assert_eq!(
+        cache.visits[sliding_visit].ring_start,
+        snapshot.visits[sliding_visit].ring_start
+    );
+
+    let logits = model.last_token_logits(&[150_409], &mut cache)?;
+    let ring_after_decode = cache.visits[sliding_visit].ring_start;
+    assert_ne!(
+        ring_after_decode, snapshot.visits[sliding_visit].ring_start,
+        "decode should advance a full sliding-window ring"
+    );
+
+    // Restoring the snapshot must restore both the tensor handles and the ring
+    // metadata. A shared-buffer mutation would change the continuation here.
+    cache.restore(&snapshot);
+    assert_eq!(
+        cache.visits[sliding_visit].ring_start,
+        snapshot.visits[sliding_visit].ring_start
+    );
+    let logits_restored = model.last_token_logits(&[150_409], &mut cache)?;
+    let max_diff = logits
+        .iter()
+        .zip(logits_restored.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "ring snapshot restore drift {max_diff}");
+    Ok(())
+}

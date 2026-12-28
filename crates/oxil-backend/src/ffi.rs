@@ -461,6 +461,7 @@ pub(crate) mod raw {
         ) -> Result<UniquePtr<MlxArray>>;
         fn mlx_list_new() -> UniquePtr<MlxArrayList>;
         fn mlx_list_push(list: Pin<&mut MlxArrayList>, arr: &MlxArray);
+        fn mlx_array_is_donatable(arr: &MlxArray) -> bool;
         fn mlx_list_len(list: &MlxArrayList) -> usize;
         fn mlx_list_clone(list: &MlxArrayList, idx: usize) -> Result<UniquePtr<MlxArray>>;
         fn mlx_list_take(list: Pin<&mut MlxArrayList>, idx: usize) -> Result<UniquePtr<MlxArray>>;
@@ -515,6 +516,8 @@ pub(crate) mod raw {
             runner: Pin<&mut InklingDecodeRunner>,
             inputs: &MlxArrayList,
             pos: i32,
+            reusable_cache: &[u8],
+            ring_starts: &[u32],
         ) -> Result<UniquePtr<MlxArrayList>>;
         fn mlx_compiled_call(
             compiled: &MlxCompiled,

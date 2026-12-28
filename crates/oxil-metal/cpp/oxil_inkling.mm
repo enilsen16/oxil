@@ -66,6 +66,8 @@ struct InklingAttnParams {
   std::uint32_t splits;
   std::uint32_t gqa;
   std::uint32_t sliding;
+  std::uint32_t ring_start;
+  std::uint32_t ring;
   float scale;
 };
 
@@ -205,8 +207,16 @@ void oxil_metal_inkling_attn_step_external(
           kSlotWorkspace) {
     throw std::invalid_argument("oxil-metal inkling: unsupported attention geometry");
   }
-  if (d.new_s > 1u && d.old_s != d.new_s && d.old_s != d.new_s - 1u) {
-    throw std::invalid_argument("oxil-metal inkling: cache size transition unsupported");
+  // Sliding-window caches intentionally shrink back to the fixed window after
+  // prefill or a larger intermediate cache.  The copy kernel below drops the
+  // oldest rows and packs the retained suffix into the new output buffer.
+  const bool sliding_rollover =
+      d.sliding != 0u && d.window != 0u && d.new_s == d.window && d.old_s >= d.window;
+  if (d.new_s > 1u && !sliding_rollover &&
+      d.old_s != d.new_s && d.old_s != d.new_s - 1u) {
+    throw std::invalid_argument(
+        "oxil-metal inkling: cache size transition unsupported old_s=" +
+        std::to_string(d.old_s) + " new_s=" + std::to_string(d.new_s));
   }
   if (d.q_buf == 0ULL || d.k_buf == 0ULL || d.v_buf == 0ULL || d.r_buf == 0ULL ||
       d.gate_buf == 0ULL || d.sinks_buf == 0ULL || d.q_scale_buf == 0ULL ||
@@ -227,9 +237,9 @@ void oxil_metal_inkling_attn_step_external(
   } guard{&stream};
 
   id<MTLComputePipelineState> pso_prep = ctx.get_pipeline(
-      "oxil_inkling_prepare_v1", kInklingDirectAttnSource, "inkling_prepare", 31u);
+      "oxil_inkling_prepare_v2", kInklingDirectAttnSource, "inkling_prepare", 31u);
   id<MTLComputePipelineState> pso_copy = ctx.get_pipeline(
-      "oxil_inkling_cache_copy_v1", kInklingDirectAttnSource, "inkling_cache_copy", 31u);
+      "oxil_inkling_cache_copy_v2", kInklingDirectAttnSource, "inkling_cache_copy", 31u);
   id<MTLComputePipelineState> pso_bias = ctx.get_pipeline(
       "oxil_inkling_bias_v4", kInklingDirectAttnSource, "inkling_bias", 31u);
   id<MTLComputePipelineState> pso_fused = ctx.get_pipeline(
@@ -242,7 +252,7 @@ void oxil_metal_inkling_attn_step_external(
   const std::uint32_t copy_old =
       (sliding && d.new_s == d.window && d.old_s >= d.window) ? (d.new_s - 1u) : d.old_s;
   const std::uint32_t old_drop = d.old_s - copy_old;
-  const std::uint32_t new_row = d.new_s - 1u;
+  const std::uint32_t new_row = d.ring != 0u ? d.ring_start : d.new_s - 1u;
   const std::uint32_t splits = split_count(d.new_s);
 
   const BufRef q_scratch = eng.workspace(
@@ -317,6 +327,7 @@ void oxil_metal_inkling_attn_step_external(
     stream.set_bytes(&cp, sizeof(cp), 4);
     stream.dispatch(MTLSizeMake(grid, 1, 1), MTLSizeMake(256, 1, 1));
   }
+
   const std::uint32_t n_dist = std::min(d.new_s, d.rel_extent);
   InklingBiasParams bp{};
   bp.nh = d.n_heads;
@@ -347,6 +358,8 @@ void oxil_metal_inkling_attn_step_external(
   ap.splits = splits;
   ap.gqa = d.n_heads / d.n_kv;
   ap.sliding = d.sliding;
+  ap.ring_start = d.ring_start;
+  ap.ring = d.ring;
   ap.scale = d.scale;
   stream.set_pipeline(pso_fused);
   stream.set_buffer(q_scratch, 0);

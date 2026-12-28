@@ -499,6 +499,7 @@ std::unique_ptr<MlxArray> op_gdn_gamma_tensor(const MlxArray& g);
 std::unique_ptr<MlxArray> op_cast_bf16(const MlxArray& x);
 std::unique_ptr<MlxArrayList> mlx_list_new();
 void mlx_list_push(MlxArrayList& list, const MlxArray& arr);
+bool mlx_array_is_donatable(const MlxArray& arr);
 std::size_t mlx_list_len(const MlxArrayList& list);
 std::unique_ptr<MlxArray> mlx_list_clone(const MlxArrayList& list, std::size_t idx);
 std::unique_ptr<MlxArray> mlx_list_take(MlxArrayList& list, std::size_t idx);
@@ -555,7 +556,9 @@ std::vector<mlx::core::array> inkling_direct_attn_primitive(
 std::unique_ptr<MlxArrayList> inkling_runner_call(
     InklingDecodeRunner& runner,
     const MlxArrayList& inputs,
-    std::int32_t pos);
+    std::int32_t pos,
+    rust::Slice<const std::uint8_t> reusable_cache,
+    rust::Slice<const std::uint32_t> ring_starts);
 std::unique_ptr<MlxCompiled> mlx_compile(
     rust::Fn<std::unique_ptr<MlxArrayList>(std::size_t, const MlxArrayList&)> f,
     std::size_t ctx);
