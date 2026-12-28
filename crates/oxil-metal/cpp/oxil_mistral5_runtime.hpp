@@ -3,6 +3,7 @@
 #include "oxil_arena.hpp"
 #include "oxil_context.hpp"
 #include "oxil_encoder.hpp"
+#include "oxil_hyprex.hpp"
 #include "oxil_mistral5.hpp"
 #include "oxil_mistral5_affine.hpp"
 #include "oxil_ggml.hpp"
@@ -66,13 +67,6 @@ struct M5BufRef {
   std::size_t off = 0;
 };
 
-struct M5HostExpertLoc {
-  const std::uint8_t* w1 = nullptr;
-  const std::uint8_t* s1 = nullptr;
-  const std::uint8_t* w2 = nullptr;
-  const std::uint8_t* s2 = nullptr;
-};
-
 struct M5GpuBlock {
   std::uint32_t block_idx = 0;
   bool is_dsa = false;       // false = GDP, true = DSA
@@ -117,7 +111,7 @@ struct M5GpuBlock {
   int fitq_w2_code = -1;
   bool fitq_shared_w1_isign = false;
   bool stream_experts_ondemand = false;
-  std::vector<M5HostExpertLoc> host_mxfp4_experts;
+  std::int32_t hyprex_layer_idx = -1;
 };
 
 struct M5GpuMtp {
@@ -335,10 +329,9 @@ struct Mistral5EngineImpl {
   std::uint32_t next_slot_id = 1;
   std::uint32_t mtp_recent_high_tok = 0;
 
-  // On-demand expert staging for overflow MXFP4 layers on 64 GB Macs (zero SSD thrashing!)
-  id<MTLBuffer> staged_experts_buf = nil;
-  std::size_t staged_experts_cap = 0;   // capacity in number of experts
-  id<MTLBuffer> staged_eptrs_buf = nil; // [512] M5Mxfp4ExpertPtrs
+  // HYPREX v1 tiered expert cache (`nullptr` when full model fits in RAM -> 0% overhead).
+  bool hyprex_tight_dense = false;
+  std::unique_ptr<HyprexArena> hyprex;
 
   // Shared step-transient buffers (reused across slots on single stream)
   id<MTLBuffer> tok_id_buf = nil;        // [512] uint32
@@ -591,8 +584,6 @@ void m5_build_stages(
     const std::vector<std::vector<id<MTLBuffer>>>& dense_block_bufs,
     const std::vector<std::vector<id<MTLBuffer>>>& expert_block_bufs,
     const std::vector<id<MTLBuffer>>& head_bufs);
-
-void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts);
 
 void m5_ensure_exact_scratch(
     Mistral5EngineImpl& e,

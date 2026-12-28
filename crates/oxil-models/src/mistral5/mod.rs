@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use oxil_metal::mistral5::{M5MemStats, Mistral5MetalEngine};
+use oxil_metal::mistral5::{M5HyprexStats, M5MemStats, Mistral5MetalEngine};
 
 use crate::ModelError;
 use crate::media::MediaInput;
@@ -388,6 +388,13 @@ impl Mistral5Model {
     pub fn mem_stats(&self) -> Result<M5MemStats, ModelError> {
         self.engine
             .mem_stats()
+            .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))
+    }
+
+    /// Returns live HYPREX v1 tiered expert cache stats (`active == false` when full-RAM).
+    pub fn hyprex_stats(&self) -> Result<M5HyprexStats, ModelError> {
+        self.engine
+            .hyprex_stats()
             .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))
     }
 

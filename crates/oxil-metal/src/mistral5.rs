@@ -7,7 +7,13 @@ pub use raw::{
     M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc,
     M5MemStats, M5MtpDesc, M5StepOut, M5TensorRef,
 };
-pub use raw_m5::M5StateLayout;
+pub use raw_m5::{M5HyprexStats, M5StateLayout};
+
+/// Runs the standalone HYPREX v1 unit + multi-slab + `PrefillBypass` self-test.
+pub fn hyprex_selftest() -> Result<(), MetalError> {
+    raw_m5::oxil_metal_hyprex_selftest()?;
+    Ok(())
+}
 
 /// Compiles all 27 Mistral 5 Metal 3/4 shaders into the binary archive and runs the MXFP4 kernel self-test.
 #[must_use]
@@ -352,6 +358,11 @@ impl Mistral5MetalEngine {
     /// Returns live memory usage, KV positions, and Metal 4 status.
     pub fn mem_stats(&self) -> Result<M5MemStats, MetalError> {
         Ok(raw::oxil_metal_m5_mem_stats(self.handle)?)
+    }
+
+    /// Returns live HYPREX v1 tiered expert cache stats (active=false when full model fits in RAM).
+    pub fn hyprex_stats(&self) -> Result<M5HyprexStats, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_hyprex_stats(self.handle)?)
     }
 
     /// Copies the last committed post-norm hidden state `[dim]` into `out_hidden` (FP32).

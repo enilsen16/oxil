@@ -413,6 +413,30 @@ pub fn m5_health_payload(
             .mapped_weight_bytes()
             .saturating_add(model.owned_weight_bytes());
     }
+    let hyprex = model.hyprex_stats().unwrap_or_default();
+    let hyprex_json = hyprex.active.then(|| {
+        let total = hyprex.hits.saturating_add(hyprex.misses);
+        #[allow(clippy::cast_precision_loss)]
+        let hit_rate = if total > 0 {
+            round3((hyprex.hits as f64) / (total as f64))
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "pinned_layers": hyprex.pinned_layers,
+            "tiered_layers": hyprex.tiered_layers,
+            "arena_slots": hyprex.arena_slots,
+            "total_tiered_experts": hyprex.total_tiered_experts,
+            "arena_bytes": hyprex.arena_bytes,
+            "bypass_bytes": hyprex.bypass_bytes,
+            "hits": hyprex.hits,
+            "misses": hyprex.misses,
+            "hit_rate": hit_rate,
+            "prefill_bypass_loads": hyprex.prefill_bypass_loads,
+            "ssd_read_bytes": hyprex.ssd_read_bytes,
+            "ssd_read_ms": round2(hyprex.ssd_read_ms),
+        })
+    });
     let mut body = serde_json::json!({
         "status": if matches!(vm_pressure, "critical" | "hard") { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
@@ -421,6 +445,7 @@ pub fn m5_health_payload(
         "model_format": model_format,
         "decode_backend": backend,
         "nax_active": backend.contains("nax"),
+        "hyprex_active": hyprex.active,
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),
         "vision_mode": vmode,
@@ -448,6 +473,9 @@ pub fn m5_health_payload(
         "diag": diag,
     });
     if let Some(obj) = body.as_object_mut() {
+        if let Some(hj) = hyprex_json {
+            obj.insert("hyprex".to_owned(), hj);
+        }
         obj.extend(gpu_queue_fields());
     }
     body

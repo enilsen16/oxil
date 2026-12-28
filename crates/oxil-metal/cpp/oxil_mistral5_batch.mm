@@ -1,4 +1,5 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 #include "oxil_mistral5_state.hpp"
 #include "oxil_gpu_sampling.hpp"
 
@@ -22,10 +23,6 @@ inline BufRef mk_buf(id<MTLBuffer> b, std::size_t off = 0u) {
 
 inline BufRef mk_ref(const M5BufRef& r) {
   return mk_buf(r.buf, r.off);
-}
-
-inline std::size_t align64_b(std::size_t n) {
-  return (n + 63u) & ~std::size_t(63u);
 }
 
 struct M5WideReadParamsHost {
@@ -473,58 +470,8 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
               b.fitq_shared_w1_isign,
               sc, L.norm1, sc, L.norm2, sc, L.upd1, sc, L.upd2, L, B);
         } else {
-          m5_encode_moe_router_and_shared(
-              s, psos, *eng,
-              b.moe_gate, b.moe_router_bias_f32, b.moe_down, b.shared_w1, b.shared_w2,
-              sc, L.norm1, sc, L.norm2, sc, L.upd2, L, B);
-          s.commit_and_wait();
-
-          const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-              static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
-          const std::size_t total_slots = std::size_t(B) * eng->moe_top_k;
-          std::uint8_t seen[512] = {};
-          std::uint32_t uniq[512];
-          std::size_t u_cnt = 0u;
-          for (std::size_t i = 0u; i < total_slots; ++i) {
-            const std::uint32_t eid = topk_ids[i];
-            if (eid < eng->moe_num_experts && !seen[eid]) {
-              seen[eid] = 1u;
-              uniq[u_cnt++] = eid;
-            }
-          }
-          m5_ensure_staged_experts(*eng, u_cnt);
-
-          struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-          const std::size_t w1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 2u);
-          const std::size_t s1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 32u);
-          const std::size_t w2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 2u);
-          const std::size_t s2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 32u);
-          const std::size_t o_s1 = align64_b(w1_b);
-          const std::size_t o_w2 = o_s1 + align64_b(s1_b);
-          const std::size_t o_s2 = o_w2 + align64_b(w2_b);
-          const std::size_t stride = o_s2 + align64_b(s2_b);
-          auto* dst_base = static_cast<std::uint8_t*>(eng->staged_experts_buf.contents);
-          const std::uint64_t gpu_base = eng->staged_experts_buf.gpuAddress;
-          auto* eptrs = static_cast<GpuMxfp4*>(eng->staged_eptrs_buf.contents);
-          for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-            const std::uint32_t eid = uniq[ui];
-            const auto& hloc = b.host_mxfp4_experts[eid];
-            const std::size_t off = ui * stride;
-            auto* dp = dst_base + off;
-            std::memcpy(dp, hloc.w1, w1_b);
-            std::memcpy(dp + o_s1, hloc.s1, s1_b);
-            std::memcpy(dp + o_w2, hloc.w2, w2_b);
-            std::memcpy(dp + o_s2, hloc.s2, s2_b);
-            eptrs[eid] = GpuMxfp4{
-                gpu_base + off, gpu_base + off + o_s1,
-                gpu_base + off + o_w2, gpu_base + off + o_s2};
-          }
-
-          s.begin();
-          eng->sync_residency_and_attach_stage_slots(s, si, slot_ids.data(), B);
-          m5_encode_moe_routed_tail(
-              s, psos, *eng, b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1, false, sc, L.upd1, L, B);
+          m5_hyprex_run_moe_block(
+              *eng, s, psos, b, si, slot_ids.data(), B, L, B, false);
         }
 
         m5_encode_wide_write_read_next(

@@ -132,7 +132,8 @@ ResolvedSlice resolve_slice(
   }
   const std::size_t end = off + std::max<std::size_t>(byte_len, 1u);
   const std::size_t wi = off / kWinBytes;
-  if (wi < sh.windows.size() && end <= sh.windows[wi].file_end) {
+  if (!(allow_small_pack && eng.hyprex_tight_dense) &&
+      wi < sh.windows.size() && end <= sh.windows[wi].file_end) {
     const auto& win = sh.windows[wi];
     const std::size_t local = off - win.file_start;
     used_bufs.push_back(win.buf);
@@ -186,7 +187,11 @@ void populate_scratch_residency(
   if (eng.sample_arena) { add(eng.sample_arena->private_buf()); add(eng.sample_arena->shared_buf()); }
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
   add(eng.scratch_buf); add(eng.dsa_scores_buf);
-  add(eng.staged_experts_buf); add(eng.staged_eptrs_buf);
+  if (eng.hyprex) {
+    std::vector<id<MTLBuffer>> bp;
+    eng.hyprex->append_bypass_buffers(bp);
+    for (id<MTLBuffer> b : bp) add(b);
+  }
   add(eng.ggml_tile_w_buf); add(eng.ggml_tile_y_buf);
   add(eng.hypic_a_buf); add(eng.hypic_b_buf);
   add(eng.hypic_a_f16_buf); add(eng.hypic_b_f16_buf);
@@ -476,38 +481,6 @@ M5BufRef m5_build_router_bias_f32(
   return M5BufRef{sl.buf, sl.off};
 }
 
-void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts) {
-  id<MTLDevice> dev = OxilContext::instance().device();
-  if (!eng.staged_eptrs_buf) {
-    eng.staged_eptrs_buf = [dev newBufferWithLength:std::size_t(eng.moe_num_experts) * 32u
-                                            options:MTLResourceStorageModeShared];
-    if (!eng.staged_eptrs_buf) {
-      throw std::runtime_error("oxil-metal m5: staged_eptrs_buf alloc failed");
-    }
-#if OXIL_HAS_METAL32_SDK
-    eng.engine_res_dirty = true;
-#endif
-  }
-  if (eng.staged_experts_cap >= n_experts) return;
-  const std::size_t new_cap = std::min<std::size_t>(
-      eng.moe_num_experts, std::max<std::size_t>(n_experts, std::max<std::size_t>(64u, eng.staged_experts_cap * 2u)));
-  const std::size_t w1_b = std::size_t(eng.moe_inter_dim) * (eng.moe_latent_dim / 2u);
-  const std::size_t s1_b = std::size_t(eng.moe_inter_dim) * (eng.moe_latent_dim / 32u);
-  const std::size_t w2_b = std::size_t(eng.moe_latent_dim) * (eng.moe_inter_dim / 2u);
-  const std::size_t s2_b = std::size_t(eng.moe_latent_dim) * (eng.moe_inter_dim / 32u);
-  const std::size_t stride = align64(w1_b) + align64(s1_b) + align64(w2_b) + align64(s2_b);
-  id<MTLBuffer> nb = [dev newBufferWithLength:new_cap * stride
-                                      options:MTLResourceStorageModeShared];
-  if (!nb) {
-    throw std::runtime_error("oxil-metal m5: staged_experts_buf alloc failed");
-  }
-  eng.staged_experts_buf = nb;
-  eng.staged_experts_cap = new_cap;
-#if OXIL_HAS_METAL32_SDK
-  eng.engine_res_dirty = true;
-#endif
-}
-
 void m5_build_stages(
     Mistral5EngineImpl& eng,
     const std::vector<std::vector<id<MTLBuffer>>>& dense_block_bufs,
@@ -521,18 +494,34 @@ void m5_build_stages(
   // Q2.5-FITQ AND 44 GiB Q3-MTP stay 1 CB even under macOS file-cache pressure; 33.12 GiB on 48 GB
   // -> Ultra-26G stays 1 CB while 35 GiB Q2.5 cleanly stages for Issue #37!).
   const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws_hw) * 0.92);
-  const std::uint64_t stream_budget = static_cast<std::uint64_t>(double(ws) * 0.72);
   const std::uint64_t stage_budget = static_cast<std::uint64_t>(double(ws) * 0.55);
   const std::uint32_t n_blocks = static_cast<std::uint32_t>(dense_block_bufs.size());
 
+  // HYPREX v1 single-stage path: fixed weights + early pinned layers + chunked HyprexArena slabs
+  // all live inside ONE immutable Tier-1 residency set (`stages[0]`), with zero duplicate mmap
+  // pages for tiered tail layers.
+  if (eng.hyprex) {
+    std::vector<id<MTLBuffer>> cur = head_bufs;
+    for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
+      cur.insert(cur.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
+      cur.insert(cur.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
+    }
+    eng.hyprex->append_arena_buffers(cur);
+    m5_dedup_bufs(cur);
+    M5ExecStage st;
+    st.block_begin = 0u;
+    st.block_end = n_blocks;
+    st.includes_embed = true;
+    st.includes_head = true;
+    st.weight_bufs = std::move(cur);
+    eng.stages.push_back(std::move(st));
+    return;
+  }
+
   std::vector<id<MTLBuffer>> all_bufs;
-  bool any_compact_experts = false;
   for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
     all_bufs.insert(all_bufs.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
     all_bufs.insert(all_bufs.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
-    if (eng.blocks[bi].ffn_kind == 2u && eng.blocks[bi].expert_format != 0u) {
-      any_compact_experts = true;
-    }
   }
   all_bufs.insert(all_bufs.end(), head_bufs.begin(), head_bufs.end());
   m5_dedup_bufs(all_bufs);
@@ -544,42 +533,6 @@ void m5_build_stages(
     st.includes_embed = true;
     st.includes_head = true;
     st.weight_bufs = std::move(all_bufs);
-    eng.stages.push_back(std::move(st));
-    return;
-  }
-
-  // Zero-thrash on-demand expert staging for native MXFP4 when full 63 GB exceeds working set (e.g. 64 GB Mac):
-  // Keep 100% of dense layers + lm_head + as many full MoE layers as fit in `stream_budget` (~37 GiB)
-  // permanently resident, and stream ONLY the active top-10 experts (~33 MB/layer) for the ~8-10 tail blocks!
-  if (!any_compact_experts) {
-    std::vector<id<MTLBuffer>> cur = head_bufs;
-    for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
-      cur.insert(cur.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
-    }
-    m5_dedup_bufs(cur);
-
-    bool any_streamed = false;
-    for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
-      if (eng.blocks[bi].ffn_kind != 2u || expert_block_bufs[bi].empty()) continue;
-      std::vector<id<MTLBuffer>> trial = cur;
-      trial.insert(trial.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
-      m5_dedup_bufs(trial);
-      if (sum_buf_bytes(trial) <= stream_budget) {
-        cur = std::move(trial);
-      } else {
-        eng.blocks[bi].stream_experts_ondemand = true;
-        any_streamed = true;
-      }
-    }
-    if (any_streamed) {
-      m5_ensure_staged_experts(eng, 64u);
-    }
-    M5ExecStage st;
-    st.block_begin = 0u;
-    st.block_end = n_blocks;
-    st.includes_embed = true;
-    st.includes_head = true;
-    st.weight_bufs = std::move(cur);
     eng.stages.push_back(std::move(st));
     return;
   }
@@ -657,7 +610,11 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
   auto attach_m3_indirect = [&]() {
     if (stage_idx < stages.size()) s.use_resources(stages[stage_idx].weight_bufs, MTLResourceUsageRead);
     else if (stage_idx == stages.size()) s.use_resources(mtp_weight_bufs, MTLResourceUsageRead);
-    if (staged_experts_buf) s.use_resource(staged_experts_buf, MTLResourceUsageRead);
+    if (hyprex) {
+      std::vector<id<MTLBuffer>> bp;
+      hyprex->append_bypass_buffers(bp);
+      s.use_resources(bp, MTLResourceUsageRead);
+    }
     for (std::size_t k = 0u; k < n_slots; ++k) {
       auto it = slots.find(slot_ids[k]);
       if (it == slots.end() || !it->second) continue;

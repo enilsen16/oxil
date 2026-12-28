@@ -1,4 +1,5 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
 #include "shaders/mistral5_batch.hpp"
@@ -90,7 +91,8 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     final_norm = M5BufRef{};
     mtp_weight_bufs.clear();
     slots.clear();
-    active_small_slab = nil; staged_experts_buf = nil; staged_eptrs_buf = nil;
+    active_small_slab = nil;
+    hyprex.reset();
     ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear();
@@ -299,13 +301,21 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     } else {
       throw std::runtime_error("oxil-metal m5: unsupported tok_emb_bits");
     }
+    const M5HyprexPlan hyprex_plan = m5_hyprex_plan_init(*eng, init);
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
+    std::vector<HyprexExpertSpec> hyprex_specs;
+    if (hyprex_plan.enabled) {
+      hyprex_specs.reserve(
+          std::size_t(hyprex_plan.tiered_moe_layers) * std::size_t(eng->moe_num_experts));
+    }
+
     std::vector<id<MTLBuffer>> head_bufs;
     eng->wide_readout_logit = m5_resolve_buf_ref(
         *eng, dev, init.wide_readout_logit, eng->num_residuals * 2u, head_bufs);
     eng->final_norm = m5_resolve_buf_ref(*eng, dev, init.final_norm, eng->dim * 2u, head_bufs);
     eng->lm_head = m5_resolve_linear_any(*eng, dev, init.lm_head, false, head_bufs);
 
-    std::uint32_t gdp_cnt = 0u, dsa_cnt = 0u;
+    std::uint32_t gdp_cnt = 0u, dsa_cnt = 0u, moe_ord = 0u;
     eng->blocks.reserve(init.blocks.size());
     std::vector<std::vector<id<MTLBuffer>>> dense_block_bufs;
     std::vector<std::vector<id<MTLBuffer>>> expert_block_bufs;
@@ -377,7 +387,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           gb.shared_w1 = m5_resolve_linear_any(*eng, dev, bd.shared_w1, q_fp8, bbufs);
           gb.shared_w2 = m5_resolve_linear_any(*eng, dev, bd.shared_w2, q_fp8, bbufs);
           gb.expert_format = bd.expert_format;
-          if (bd.expert_format == 2u) {
+          const bool hyprex_tier_here =
+              hyprex_plan.enabled && (moe_ord >= hyprex_plan.pinned_moe_layers);
+          if (hyprex_tier_here) {
+            const std::uint32_t tli = moe_ord - hyprex_plan.pinned_moe_layers;
+            gb.expert_ptrs_buf = m5_hyprex_register_tiered_block(
+                *eng, dev, bd, gb, tli, hyprex_specs);
+            bbufs.push_back(gb.expert_ptrs_buf);
+          } else if (bd.expert_format == 2u) {
             gb.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
                 *eng, dev, bd.fitq_experts, ebufs,
                 gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
@@ -389,17 +406,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
             gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
           }
           eng->owned_weight_bufs.push_back(gb.expert_ptrs_buf);
-          if (bd.expert_format == 0u) {
-            gb.host_mxfp4_experts.reserve(bd.experts.size());
-            for (const auto& ex : bd.experts) {
-              gb.host_mxfp4_experts.push_back(M5HostExpertLoc{
-                  static_cast<const std::uint8_t*>(eng->shards[ex.w1_shard].mmap_ptr) + ex.w1_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.s1_shard].mmap_ptr) + ex.s1_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.w2_shard].mmap_ptr) + ex.w2_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.s2_shard].mmap_ptr) + ex.s2_off,
-              });
-            }
-          }
+          ++moe_ord;
         }
       }
       m5_dedup_bufs(bbufs);
@@ -407,6 +414,18 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       dense_block_bufs.push_back(std::move(bbufs));
       expert_block_bufs.push_back(std::move(ebufs));
       eng->blocks.push_back(std::move(gb));
+    }
+
+    if (hyprex_plan.enabled) {
+      std::vector<id<MTLBuffer>> fixed_and_pinned = head_bufs;
+      for (std::size_t bi = 0u; bi < dense_block_bufs.size(); ++bi) {
+        fixed_and_pinned.insert(
+            fixed_and_pinned.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
+        fixed_and_pinned.insert(
+            fixed_and_pinned.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
+      }
+      m5_hyprex_finalize_arena(
+          *eng, dev, init, hyprex_plan, std::move(hyprex_specs), fixed_and_pinned);
     }
 
     if (init.mtp.enabled) {
@@ -662,55 +681,6 @@ void oxil_metal_m5_destroy(std::uint64_t handle) {
     }
     if (doomed) { std::lock_guard<std::mutex> elk(doomed->mu); doomed->stream.reset(); }
   } catch (...) {}
-}
-
-void oxil_metal_m5_reset_cache(std::uint64_t handle) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  auto& sl = eng->active_slot();
-  sl.kv_pos = 0u;
-  sl.mtp_kv_pos = 0u;
-  sl.last_spec_len = 0u;
-  sl.mtp_step0_synced = false;
-  eng->mtp_recent_high_tok = 0u;
-  for (auto& gs : sl.gdp_states) {
-    std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
-    std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
-  }
-  std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
-}
-
-M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  std::uint64_t kv_bytes = 0u;
-  std::uint64_t gdp_bytes = 0u;
-  for (const auto& kv : eng->slots) {
-    const auto& sl = *kv.second;
-    for (const auto& c : sl.dsa_caches) {
-      if (c.kv_buf) kv_bytes += static_cast<std::uint64_t>(c.kv_buf.length);
-      if (c.idx_k_buf) kv_bytes += static_cast<std::uint64_t>(c.idx_k_buf.length);
-    }
-    if (eng->mtp.enabled && sl.mtp_dsa_cache.kv_buf) {
-      kv_bytes += static_cast<std::uint64_t>(
-          sl.mtp_dsa_cache.kv_buf.length + sl.mtp_dsa_cache.idx_k_buf.length);
-    }
-    for (const auto& g : sl.gdp_states) {
-      gdp_bytes += static_cast<std::uint64_t>(
-          g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
-          g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
-    }
-  }
-  const auto& active = eng->active_slot();
-  return M5MemStats{
-      .mapped_shard_bytes = eng->mapped_shard_bytes,
-      .owned_weight_bytes = eng->owned_weight_bytes,
-      .kv_cache_bytes = kv_bytes,
-      .gdp_state_bytes = gdp_bytes,
-      .kv_pos = active.kv_pos,
-      .mtp_kv_pos = active.mtp_kv_pos,
-      .used_metal4 = eng->use_metal4,
-  };
 }
 
 Mistral5PsoTable& mistral5_psos() {
