@@ -187,9 +187,9 @@ Qwen4StepOut run_qwen4_batch_impl(
       const auto& ly = plan.layers[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);
       scan_parts(ly.mlp_hc.down_proj); scan_lin(ly.mlp_hc.up_proj);
-      if (ly.moe.top_k == 0u || ly.moe.top_k > 8u || ly.moe.num_experts < ly.moe.top_k ||
-          ly.moe.num_experts > 512u || ly.attn_hc.hc_lowrank + HC > 1024u ||
-          ly.mlp_hc.hc_lowrank + HC > 1024u) {
+      if (ly.moe.top_k == 0u || ly.moe.top_k > 16u || B * ly.moe.top_k > 256u ||
+          ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u ||
+          ly.attn_hc.hc_lowrank + HC > 1024u || ly.mlp_hc.hc_lowrank + HC > 1024u) {
         throw std::invalid_argument("oxil_metal_qwen4_forward_batch_step layer bounds exceeded");
       }
       if (ly.ple.present) {

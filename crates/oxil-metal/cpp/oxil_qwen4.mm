@@ -368,8 +368,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       const auto& lc = caches[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);
       scan_parts(ly.mlp_hc.down_proj); scan_lin(ly.mlp_hc.up_proj);
-      if (ly.moe.top_k == 0u || ly.moe.top_k > 8u || ly.moe.num_experts < ly.moe.top_k ||
-          ly.moe.num_experts > 512u) {
+      if (ly.moe.top_k == 0u || ly.moe.top_k > 16u || L * ly.moe.top_k > 256u ||
+          ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u) {
         throw std::invalid_argument("oxil_metal_qwen4_forward_step MoE geometry out of bounds");
       }
       if (ly.attn_hc.hc_lowrank + HC > 1024u || ly.mlp_hc.hc_lowrank + HC > 1024u) {

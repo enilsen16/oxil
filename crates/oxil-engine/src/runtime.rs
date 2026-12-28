@@ -147,6 +147,21 @@ pub(crate) fn init_runtime(
         effective_enable_mtp,
     )?;
     let max_context_tokens = model.config().max_position_embeddings;
+    let qcfg = model.config();
+    let effective_kv_mode = if cfg.kv_mode == KvQuantMode::TurboQuant4
+        && (qcfg.head_dim != 256 || qcfg.num_attention_heads != qcfg.num_key_value_heads * 8)
+    {
+        tracing::info!(
+            num_heads = qcfg.num_attention_heads,
+            num_kv_heads = qcfg.num_key_value_heads,
+            head_dim = qcfg.head_dim,
+            "auto-selecting BF16 KV cache for non-GQA8 Qwen4 geometry so Direct Metal 4 stays active"
+        );
+        KvQuantMode::Bf16
+    } else {
+        cfg.kv_mode
+    };
+    let moe_batch_cap = DIRECT_BATCH_MAX_STREAMS.min(256 / qcfg.num_experts_per_tok.max(1));
     // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
     // even before lazy on-demand `Qwen4VisionTower` loading.
     let vision_cfg = model.vision_config().cloned();
@@ -154,7 +169,7 @@ pub(crate) fn init_runtime(
     let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
 
     let warmup_secs =
-        model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
+        model.warmup_serving_shaders(&backend, effective_kv_mode, mtp.as_ref(), dflash.as_ref())?;
     let direct_qwen4_ready = model.direct_metal_ready();
     let direct_qwen4_decline = model.direct_metal_decline_reason();
     let direct_dflash_ready = dflash
@@ -214,8 +229,8 @@ pub(crate) fn init_runtime(
     } else {
         cfg.max_batch_size
     };
-    let max_batch_size = requested_batch.clamp(1, DIRECT_BATCH_MAX_STREAMS);
-    if cfg.max_batch_size > DIRECT_BATCH_MAX_STREAMS {
+    let max_batch_size = requested_batch.clamp(1, moe_batch_cap);
+    if cfg.max_batch_size > moe_batch_cap {
         tracing::warn!(
             requested = cfg.max_batch_size,
             clamped = max_batch_size,
@@ -232,7 +247,7 @@ pub(crate) fn init_runtime(
         dflash_loaded: dflash.is_some(),
         vision_loaded: model.has_vision(),
         vision_mode,
-        kv_mode: cfg.kv_mode,
+        kv_mode: effective_kv_mode,
         ple_backing: if model.ple_is_mmap() {
             ResolvedPleBacking::Mmap
         } else {
@@ -264,7 +279,7 @@ pub(crate) fn init_runtime(
         telemetry,
         cache_namespace,
         max_context_tokens,
-        kv_mode: cfg.kv_mode,
+        kv_mode: effective_kv_mode,
         chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES {
             let clamped = cfg.chunk_tokens.clamp(512, 2_048);
             if clamped != cfg.chunk_tokens {

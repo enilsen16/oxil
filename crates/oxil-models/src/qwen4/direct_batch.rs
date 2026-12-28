@@ -99,6 +99,7 @@ impl Qwen4MoeModel {
             )));
         }
         if batch_size <= DIRECT_BATCH_MAX_STREAMS
+            && batch_size.saturating_mul(self.config.num_experts_per_tok) <= 256
             && let Some(out) =
                 self.try_forward_batch_direct(backend, stream_ids, tokens, caches, mode)?
         {

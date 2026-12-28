@@ -392,7 +392,7 @@ impl ModelConfig {
         let oqh = OqhConfig::parse_from_root(&root)?;
 
         let architecture = match model_type.as_str() {
-            "qwen4_moe" | "qwen4_moe_text" => {
+            "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => {
                 let text_node = root.get("text_config").unwrap_or(&root);
                 let text_cfg: Qwen4MoeTextConfig = serde_json::from_value(text_node.clone())?;
                 ModelArchitecture::Qwen4Moe(Box::new(text_cfg))
@@ -438,5 +438,65 @@ impl ModelConfig {
         } else {
             Some(16)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen38_flash_next_qwen4_exp_config_parses_cleanly() -> Result<(), ModelError> {
+        let raw = r#"{
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640,
+                "hc_count": 4,
+                "hc_lowrank": 320,
+                "ple_embed_dim": 2560,
+                "ple_layer_ids": [2],
+                "ngram_vocab_size_base": 20000000,
+                "indexer_n_heads": 4,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "max_position_embeddings": 262144,
+                "vocab_size": 248320
+            }
+        }"#;
+        let cfg = ModelConfig::from_json_str("Qwen3.8-Flash-Next-oQ4e-mtp", raw)?;
+        let ModelArchitecture::Qwen4Moe(tc) = cfg.architecture else {
+            return Err(ModelError::UnsupportedArchitecture(
+                "expected Qwen4Moe".into(),
+            ));
+        };
+        assert_eq!(tc.hidden_size, 2560);
+        assert_eq!(tc.num_attention_heads, 24);
+        assert_eq!(tc.num_key_value_heads, 2);
+        assert_eq!(tc.linear_num_key_heads, 16);
+        assert_eq!(tc.linear_num_value_heads, 48);
+        assert_eq!(tc.num_experts, 512);
+        assert_eq!(tc.num_experts_per_tok, 10);
+        assert_eq!(tc.ple_embed_dim, Some(2560));
+        assert_eq!(tc.ple_layer_ids, vec![2]);
+        assert_eq!(tc.ngram_vocab_size_base, 20_000_000);
+        Ok(())
     }
 }

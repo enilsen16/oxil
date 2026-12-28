@@ -714,7 +714,7 @@ void encode_q4_moe_block(
   const BufRef sh_dn_w = separate_shared ? rt_dn_w : BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0};
   const BufRef sh_dn_s = separate_shared ? rt_dn_w : BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0};
   const BufRef sh_dn_b = separate_shared ? rt_dn_w : BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0};
-  if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
+  if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 16u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
     stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);

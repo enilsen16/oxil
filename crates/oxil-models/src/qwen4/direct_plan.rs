@@ -456,7 +456,7 @@ impl Qwen4MoeModel {
                 || ne != ne2
                 || ne > 512
                 || moe.top_k == 0
-                || moe.top_k > 8
+                || moe.top_k > 16
                 || ne < moe.top_k
                 || gu_out != 2 * ni
                 || !ni_ok

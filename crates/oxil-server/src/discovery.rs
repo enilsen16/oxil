@@ -113,7 +113,7 @@ pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
                 effective_root.to_path_buf()
             }),
             ModelArchitecture::Unsupported { model_type } => Err(format!(
-                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
+                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `qwen4_exp`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
                 effective_root.display()
             )),
         };

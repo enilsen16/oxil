@@ -234,7 +234,7 @@ PrefillDims validate_and_scan_prefill(
     }
     chk(ly.moe.router); if (!ly.moe.has_packed_sg) chk(ly.moe.sh_gate);
     chk(ly.moe.rt_gate_up); chk(ly.moe.rt_down); chk(ly.moe.sh_gate_up); chk(ly.moe.sh_down);
-    if (ly.moe.top_k == 0u || ly.moe.top_k > 8u || ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u) {
+    if (ly.moe.top_k == 0u || ly.moe.top_k > 16u || ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u) {
       throw std::invalid_argument("oxil_metal_qwen4_prefill_chunk MoE bounds exceeded");
     }
     d.max_ni = std::max(d.max_ni, ly.moe.intermediate_size);
