@@ -84,13 +84,25 @@ pub(crate) struct InitResult {
     pub(crate) vision_cfg: Option<VisionConfig>,
 }
 
-/// Unified RAM threshold (`<= 28 GiB`) at or below which loading `MTP` alongside `DFlash2`
-/// is skipped by default to save ~530 MiB of wired GPU memory on 24 GB Macs.
-const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+/// Unified RAM threshold (`<= 40 GiB`) at or below which loading `MTP` alongside `DFlash2`
+/// is skipped by default to save ~0.5-1.6 GiB of wired GPU memory on 16-36 GB Macs.
+const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+/// Unified RAM threshold (`<= 28 GiB`) at or below which prefill `chunk_tokens` is clamped to
+/// `2048` to bound transient activation memory on 16-24 GB Macs.
+const COMPACT_CHUNK_CLAMP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
 
 #[must_use]
-const fn should_skip_redundant_mtp(phys_ram: u64, has_dflash: bool, force_mtp: bool) -> bool {
-    phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES && has_dflash && !force_mtp
+const fn should_skip_redundant_mtp(
+    phys_ram: u64,
+    has_dflash: bool,
+    bulk_bits: Option<u8>,
+    force_mtp: bool,
+) -> bool {
+    let tight_high_prec = matches!(bulk_bits, Some(b) if b >= 6);
+    phys_ram > 0
+        && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES
+        && (has_dflash || tight_high_prec)
+        && !force_mtp
 }
 
 pub(crate) fn init_runtime(
@@ -128,12 +140,14 @@ pub(crate) fn init_runtime(
     };
     let force_mtp = std::env::var("OXIL_FORCE_MTP")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-    let skip_mtp =
-        cfg.enable_mtp && should_skip_redundant_mtp(phys_ram, dflash.is_some(), force_mtp);
+    let skip_mtp = cfg.enable_mtp
+        && should_skip_redundant_mtp(phys_ram, dflash.is_some(), default_bits, force_mtp);
     if skip_mtp {
         tracing::info!(
             system_ram_gib = phys_ram / (1024 * 1024 * 1024),
-            "skipping redundant MTP head on <=28 GiB Mac while DFlash2 is active (~530 MiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep both)"
+            has_dflash = dflash.is_some(),
+            bulk_bits = ?default_bits,
+            "skipping MTP head on <=40 GiB Mac to preserve working-set headroom (~0.5-1.6 GiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep)"
         );
     }
     let effective_enable_mtp = cfg.enable_mtp && !skip_mtp;
@@ -280,7 +294,7 @@ pub(crate) fn init_runtime(
         cache_namespace,
         max_context_tokens,
         kv_mode: effective_kv_mode,
-        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES {
+        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_CHUNK_CLAMP_RAM_BYTES {
             let clamped = cfg.chunk_tokens.clamp(512, 2_048);
             if clamped != cfg.chunk_tokens {
                 tracing::info!(
@@ -526,10 +540,16 @@ mod tests {
     #[test]
     fn compact_mac_skips_redundant_mtp_only_when_dflash_is_loaded() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert!(should_skip_redundant_mtp(24 * GIB, true, false));
-        assert!(!should_skip_redundant_mtp(24 * GIB, false, false));
-        assert!(!should_skip_redundant_mtp(24 * GIB, true, true));
-        assert!(!should_skip_redundant_mtp(32 * GIB, true, false));
-        assert!(!should_skip_redundant_mtp(64 * GIB, true, false));
+        assert!(should_skip_redundant_mtp(16 * GIB, true, None, false));
+        assert!(should_skip_redundant_mtp(24 * GIB, true, Some(4), false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, false, Some(4), false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, true, Some(4), true));
+        assert!(should_skip_redundant_mtp(32 * GIB, true, Some(4), false));
+        assert!(should_skip_redundant_mtp(36 * GIB, true, Some(6), false));
+        // 6-bit/8-bit on <=40 GiB Mac also skips MTP without DFlash2 to stay under the working set.
+        assert!(should_skip_redundant_mtp(36 * GIB, false, Some(6), false));
+        assert!(!should_skip_redundant_mtp(36 * GIB, false, Some(6), true));
+        assert!(!should_skip_redundant_mtp(48 * GIB, true, Some(6), false));
+        assert!(!should_skip_redundant_mtp(64 * GIB, true, Some(6), false));
     }
 }

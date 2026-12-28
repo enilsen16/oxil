@@ -423,24 +423,48 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             _ => (None, None),
         };
         let resolved_ple = ple_offload.resolve_for_model(phys_ram, ckpt_bits);
+        let ckpt_is_compact = ckpt_is_fitq || parsed_cfg.as_ref().is_some_and(|c| c.oqh.is_some());
         let min_recommended_ram = match resolved_ple {
             ResolvedPleBacking::Ram if matches!(ckpt_bits, Some(b) if b >= 6) => {
                 80 * 1024 * 1024 * 1024
             }
             ResolvedPleBacking::Ram => 53 * 1024 * 1024 * 1024,
+            ResolvedPleBacking::Mmap if ckpt_is_compact => 16 * 1024 * 1024 * 1024,
+            ResolvedPleBacking::Mmap if matches!(ckpt_bits, Some(b) if b >= 6) => {
+                48 * 1024 * 1024 * 1024
+            }
             ResolvedPleBacking::Mmap => 24 * 1024 * 1024 * 1024,
         };
         if phys_ram > 0 && phys_ram < min_recommended_ram {
-            warn!(
+            match resolved_ple {
+                ResolvedPleBacking::Ram => warn!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "Unified RAM is tight for this model + PLE mode; pass --ple-offload mmap to save ~10.8-21 GiB with KL=0"
+                ),
+                ResolvedPleBacking::Mmap => warn!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "Unified RAM is tight even with PLE mmap; consider --no-dflash or a smaller quantization (e.g. Qwen4-OXIL-Lite oQh/FITQ or 4-bit)"
+                ),
+            }
+        }
+        let skip_auto_dflash_tight_ram = cli.dflash_dir.is_none()
+            && phys_ram > 0
+            && phys_ram <= 40 * 1024 * 1024 * 1024
+            && matches!(ckpt_bits, Some(b) if b >= 6);
+        if skip_auto_dflash_tight_ram && !cli.no_dflash {
+            info!(
                 system_ram_gib = phys_ram / (1024 * 1024 * 1024),
-                ple_offload = resolved_ple.as_label(),
                 ckpt_bits = ?ckpt_bits,
-                "Unified RAM is tight for this model + PLE mode; pass --ple-offload mmap to save ~10.8-21 GiB with KL=0"
+                "skipping auto-discovered DFlash2 on <=40 GiB Mac for >=6-bit Qwen4 to stay under working-set ceiling (~460 MiB saved; pass --dflash-dir to force)"
             );
         }
         let dflash_resolved = resolve_dflash_dir(
             cli.dflash_dir.as_deref(),
-            cli.no_dflash,
+            cli.no_dflash || skip_auto_dflash_tight_ram,
             &ckpt,
             exp_hidden,
             exp_vocab,
@@ -470,7 +494,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             allow_local_media,
             "loading Qwen4 model + Metal shader warmup"
         );
-        if dflash_dir.is_none() && !cli.no_dflash {
+        if dflash_dir.is_none() && !cli.no_dflash && !skip_auto_dflash_tight_ram {
             warn!(
                 "DFlash2 not found; run `oxil models pull dflash2` (or pass --dflash-dir) for ~1.8-2x faster lossless decode"
             );
