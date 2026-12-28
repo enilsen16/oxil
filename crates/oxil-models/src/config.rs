@@ -336,11 +336,15 @@ impl Qwen4MoeTextConfig {
     }
 }
 
+pub use crate::inkling2::config::{Inkling2LoopConfig, Inkling2LoopCoreConfig};
+
 /// Supported model architectures parsed from an MLX checkpoint directory.
 #[derive(Debug, Clone)]
 pub enum ModelArchitecture {
     /// Qwen4 hybrid `GatedDeltaNet` + QSA + `MoE` checkpoint (`qwen4_moe`).
     Qwen4Moe(Box<Qwen4MoeTextConfig>),
+    /// Inkling 2 looped text checkpoint (`inkling2_loop`).
+    Inkling2Loop(Box<Inkling2LoopConfig>),
     /// Unrecognized architecture preserved with its raw `model_type`.
     Unsupported {
         /// Value of `model_type` in `config.json`.
@@ -406,6 +410,12 @@ impl ModelConfig {
                 let text_cfg: Qwen4MoeTextConfig = serde_json::from_value(text_node.clone())?;
                 ModelArchitecture::Qwen4Moe(Box::new(text_cfg))
             }
+            "inkling2_loop" | "inkling2_loop_text" | "inkling2" => {
+                let text_node = root.get("text_config").unwrap_or(&root);
+                let text_cfg: Inkling2LoopConfig = serde_json::from_value(text_node.clone())?;
+                text_cfg.validate().map_err(ModelError::InvalidShape)?;
+                ModelArchitecture::Inkling2Loop(Box::new(text_cfg))
+            }
             _ => ModelArchitecture::Unsupported { model_type },
         };
 
@@ -431,6 +441,12 @@ impl ModelConfig {
             &self.architecture,
             ModelArchitecture::Qwen4Moe(cfg) if cfg.linear_layer_count() > 0
         )
+    }
+
+    /// Returns `true` when this is an Inkling 2 checkpoint.
+    #[must_use]
+    pub fn is_inkling2(&self) -> bool {
+        matches!(&self.architecture, ModelArchitecture::Inkling2Loop(_))
     }
 
     /// Estimates the effective bit-width of the checkpoint's bulk memory tables (`PLE` + `MoE`).

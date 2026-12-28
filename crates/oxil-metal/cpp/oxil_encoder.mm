@@ -141,6 +141,9 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
           }
           gpu_queue_note_recovery();
         }
+        if (wait_ev && wait_val > 0ULL) {
+          [OxilContext::instance().queue_m4() waitForEvent:wait_ev value:wait_val];
+        }
         ring_slot_ ^= 1u;
         uniform_cursor_ = 0;
         [alloc_m4_[ring_slot_] reset];
@@ -239,6 +242,10 @@ void OxilCommandStream::collect_internal_buffers(std::vector<id<MTLBuffer>>& out
 void OxilCommandStream::set_pipeline(id<MTLComputePipelineState> pso) {
   if (pso == bound_pso_) return;
   bound_pso_ = pso;
+  if (external_) {
+    if (ext_.set_pipeline) ext_.set_pipeline(ext_.ctx, (__bridge void*)pso);
+    return;
+  }
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
@@ -251,6 +258,10 @@ void OxilCommandStream::set_pipeline(id<MTLComputePipelineState> pso) {
 }
 
 void OxilCommandStream::set_buffer(const BufRef& ref, std::uint32_t index) {
+  if (external_) {
+    if (ext_.set_buffer) ext_.set_buffer(ext_.ctx, ref.mtl_buf, ref.offset, index);
+    return;
+  }
   id<MTLBuffer> buf = OxilArena::unwrap(ref);
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
@@ -262,37 +273,6 @@ void OxilCommandStream::set_buffer(const BufRef& ref, std::uint32_t index) {
 #endif
   }
   [enc_m3_ setBuffer:buf offset:ref.offset atIndex:index];
-}
-
-void OxilCommandStream::set_bytes(const void* data, std::size_t length, std::uint32_t index) {
-  if (use_m4_) {
-#if OXIL_HAS_METAL4_SDK
-    if (@available(macOS 26.0, *)) {
-      const std::uint64_t aligned = (static_cast<std::uint64_t>(length) + 15ULL) & ~15ULL;
-      if (uniform_cursor_ + aligned > kUniformRingBytes) {
-        throw std::runtime_error("oxil-metal: Metal 4 UniformRingBuffer overflow");
-      }
-      id<MTLBuffer> ub = uniform_ring_[ring_slot_];
-      std::memcpy(static_cast<std::uint8_t*>(ub.contents) + uniform_cursor_, data, length);
-      [arg_table_ setAddress:(ub.gpuAddress + uniform_cursor_) atIndex:index];
-      uniform_cursor_ += aligned;
-      return;
-    }
-#endif
-  }
-  [enc_m3_ setBytes:data length:length atIndex:index];
-}
-
-void OxilCommandStream::dispatch(MTLSize grid_tgs, MTLSize tg_threads) {
-  if (use_m4_) {
-#if OXIL_HAS_METAL4_SDK
-    if (@available(macOS 26.0, *)) {
-      [enc_m4_ dispatchThreadgroups:grid_tgs threadsPerThreadgroup:tg_threads];
-      return;
-    }
-#endif
-  }
-  [enc_m3_ dispatchThreadgroups:grid_tgs threadsPerThreadgroup:tg_threads];
 }
 
 void OxilCommandStream::dispatch_indirect(const BufRef& indirect_buf, MTLSize tg_threads) {
@@ -309,20 +289,6 @@ void OxilCommandStream::dispatch_indirect(const BufRef& indirect_buf, MTLSize tg
   [enc_m3_ dispatchThreadgroupsWithIndirectBuffer:buf
                              indirectBufferOffset:indirect_buf.offset
                             threadsPerThreadgroup:tg_threads];
-}
-
-void OxilCommandStream::barrier() {
-  if (use_m4_) {
-#if OXIL_HAS_METAL4_SDK
-    if (@available(macOS 26.0, *)) {
-      [enc_m4_ barrierAfterEncoderStages:MTLStageDispatch
-                     beforeEncoderStages:MTLStageDispatch
-                       visibilityOptions:MTL4VisibilityOptionDevice];
-      return;
-    }
-#endif
-  }
-  [enc_m3_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void OxilCommandStream::barrier_queue_dispatch() {

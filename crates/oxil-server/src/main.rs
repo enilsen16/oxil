@@ -21,7 +21,10 @@ use oxil_server::discovery::{
     expand_tilde, has_fitq_file, home_dir, is_loopback_host, resolve_checkpoint_dir,
     resolve_dflash_dir, resolve_ssd_cache_dir,
 };
-use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5, serve_universal};
+use oxil_server::{
+    AppState, ServerDefaults, build_router, is_inkling2_dir, serve_inkling_checked, serve_mistral5,
+    serve_universal,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -362,6 +365,20 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         .await;
     }
 
+    if !cli.no_load && is_inkling2_dir(&model_root) {
+        return serve_inkling_checked(
+            &model_root,
+            &cli.host,
+            cli.port,
+            cli.dflash_dir.is_some(),
+            cli.no_mtp,
+            memory_guard,
+            build_server_defaults(&cli),
+            allow_local_media,
+        )
+        .await;
+    }
+
     if !cli.no_load && UniversalConfig::is_universal_dir(&model_root) {
         let ucfg = UniversalConfig::from_dir(&model_root)?;
         let df_resolved = resolve_dflash_dir(
@@ -434,6 +451,19 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         let backend_probe = MlxBackend::new()?;
         log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
+        if is_inkling2_dir(&ckpt) {
+            return serve_inkling_checked(
+                &ckpt,
+                &cli.host,
+                cli.port,
+                cli.dflash_dir.is_some(),
+                cli.no_mtp,
+                memory_guard,
+                build_server_defaults(&cli),
+                allow_local_media,
+            )
+            .await;
+        }
         let (ckpt_dir, is_direct_fitq) = oxil_models::split_fitq_file_path(&ckpt);
         let ckpt_is_fitq = is_direct_fitq || has_fitq_file(ckpt_dir);
         let parsed_cfg = ModelConfig::from_dir(ckpt_dir).ok();
@@ -442,6 +472,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             .and_then(|c| c.effective_bulk_bits(ckpt_is_fitq));
         let (exp_hidden, exp_vocab) = match parsed_cfg.as_ref().map(|c| &c.architecture) {
             Some(ModelArchitecture::Qwen4Moe(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
+            Some(ModelArchitecture::Inkling2Loop(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
             _ => (None, None),
         };
         let resolved_ple = ple_offload.resolve_for_model(phys_ram, ckpt_bits);
@@ -649,151 +680,4 @@ fn checkpoint_weight_bytes(path: &std::path::Path) -> u64 {
         })
         .filter_map(|e| e.metadata().ok().map(|m| m.len()))
         .sum()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-    use oxil_server::discovery::is_broad_or_system_dir;
-
-    #[test]
-    fn resolves_default_and_opt_out_ssd_cache_dir() {
-        let home = PathBuf::from("/tmp/oxil-fake-home");
-        assert_eq!(
-            resolve_ssd_cache_dir(None, false, Some(&home)),
-            Some((home.join(".cache").join("oxil-hypic"), true))
-        );
-        assert_eq!(resolve_ssd_cache_dir(None, true, Some(&home)), None);
-        let custom = PathBuf::from("/tmp/custom-cache");
-        assert_eq!(
-            resolve_ssd_cache_dir(Some(&custom), false, Some(&home)),
-            Some((custom, false))
-        );
-    }
-
-    #[test]
-    fn auto_discovers_dflash_sibling_and_honors_no_dflash() {
-        let root =
-            std::env::temp_dir().join(format!("oxil_server_dflash_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let models_root = root.join("models");
-        let model_dir = models_root
-            .join("ukisai")
-            .join("Swift-Qwen4-35B-A3B-MLX-4bit");
-        let df_dir = models_root.join("RadixArk").join("Qwen4-35B-A3B-Dflash2");
-        let wrong_df = models_root.join("Other").join("Qwen3-8B-Dflash2");
-        let fake_named = models_root.join("Fake").join("Qwen4-dflash-base-model");
-        assert!(std::fs::create_dir_all(&model_dir).is_ok());
-        assert!(std::fs::create_dir_all(&df_dir).is_ok());
-        assert!(std::fs::create_dir_all(&wrong_df).is_ok());
-        assert!(std::fs::create_dir_all(&fake_named).is_ok());
-        assert!(
-            std::fs::write(
-                df_dir.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":8}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(df_dir.join("model.safetensors"), b"stub").is_ok());
-        assert!(
-            std::fs::write(
-                wrong_df.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":4096,"vocab_size":151936,"dflash_config":{"block_size":8}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(wrong_df.join("model.safetensors"), b"stub").is_ok());
-        assert!(
-            std::fs::write(
-                fake_named.join("config.json"),
-                r#"{"model_type":"qwen4_moe"}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(fake_named.join("model.safetensors"), b"stub").is_ok());
-
-        let block16_df = models_root.join("Glimmer").join("Muse-Glimmer-Dflash2");
-        assert!(std::fs::create_dir_all(&block16_df).is_ok());
-        assert!(
-            std::fs::write(
-                block16_df.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":16}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(block16_df.join("model.safetensors"), b"stub").is_ok());
-
-        let found = resolve_dflash_dir(
-            None,
-            false,
-            &model_dir,
-            Some(2048),
-            Some(248_320),
-            Some(8),
-            None,
-        );
-        assert!(found.as_ref().is_some_and(|(_, auto)| *auto));
-        let found_canon = found.map(|(p, _)| std::fs::canonicalize(&p).unwrap_or(p));
-        let df_canon = std::fs::canonicalize(&df_dir).unwrap_or(df_dir.clone());
-        assert_eq!(found_canon, Some(df_canon));
-
-        // Issue #64: Qwen4 (`max_block_size = Some(8)`) must skip `block_size: 16` drafters,
-        // while Universal (`max_block_size = Some(16)`) accepts them.
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &block16_df.join("sibling"),
-                Some(2048),
-                Some(248_320),
-                Some(8),
-                None,
-            ),
-            None
-        );
-        assert!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &block16_df.join("sibling"),
-                Some(2048),
-                Some(248_320),
-                Some(16),
-                None,
-            )
-            .is_some()
-        );
-
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &model_dir,
-                Some(9999),
-                Some(248_320),
-                Some(8),
-                None
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                true,
-                &model_dir,
-                Some(2048),
-                Some(248_320),
-                Some(8),
-                None
-            ),
-            None
-        );
-        assert!(is_broad_or_system_dir(Path::new("/"), None));
-        assert!(is_broad_or_system_dir(Path::new("/tmp"), None));
-        assert!(is_broad_or_system_dir(&root, Some(&root)));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

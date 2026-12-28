@@ -8,6 +8,7 @@ mod fail_fast;
 mod ffi;
 mod ffi_asr;
 mod ffi_gpu;
+mod ffi_inkling;
 mod ffi_m5;
 /// HYPREX tiered MoE expert caching FFI for Qwen4 Direct Metal 3/4.
 pub mod ffi_q4_hyprex;
@@ -17,6 +18,8 @@ pub mod ffi_qwen4_prefill;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
+/// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).
+pub mod inkling;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
@@ -786,12 +789,10 @@ mod tests {
     fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
         verify_v018_kernels()
     }
-
     #[test]
     fn v019_coup2_kernel_parity_and_compile() -> Result<(), MetalError> {
         verify_v019_kernels()
     }
-
     #[test]
     fn v021_nax_compile_and_affine_kernel_parity() -> Result<(), MetalError> {
         verify_v021_kernels()

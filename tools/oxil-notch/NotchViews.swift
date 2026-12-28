@@ -234,8 +234,16 @@ final class NotchContentView: NSView {
             prefillLipTrack.isHidden = true
         } else {
             let ramTxt = String(format: "%.1fG", s.residentGB)
-            rightMetricLbl.stringValue = s.swapDeltaMB >= 64 ? "\(ramTxt) SWP" : ramTxt
-            rightMetricLbl.textColor = s.swapDeltaMB >= 64 ? OxilDS.accent : OxilDS.muted
+            if s.swapDeltaMB >= 64 {
+                rightMetricLbl.stringValue = "\(ramTxt) SWP"
+                rightMetricLbl.textColor = OxilDS.accent
+            } else if s.hyprexActive {
+                rightMetricLbl.stringValue = "\(ramTxt) HX"
+                rightMetricLbl.textColor = OxilDS.paper.withAlphaComponent(0.88)
+            } else {
+                rightMetricLbl.stringValue = ramTxt
+                rightMetricLbl.textColor = OxilDS.muted
+            }
             batchBadge.isHidden = true
             prefillLipTrack.isHidden = true
         }

@@ -186,6 +186,15 @@ pub struct ChatCompletionRequest {
     /// Optional unflattened `extra_body` wrapper sent by clients that do not hoist extra fields.
     #[serde(default)]
     pub extra_body: Option<ChatExtraBody>,
+    /// Optional speculative-decoding request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Optional bundled-MTP request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Optional DFlash request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 impl ChatCompletionRequest {
@@ -391,6 +400,15 @@ pub struct ChatExtraBody {
     /// Nested `presence_penalty`.
     #[serde(default)]
     pub presence_penalty: Option<f32>,
+    /// Nested speculative-decoding request marker.
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Nested bundled-MTP request marker.
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Nested DFlash request marker.
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 impl ChatExtraBody {

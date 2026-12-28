@@ -232,6 +232,7 @@ final class MetricsPoller {
         else if rawBe.contains("nax") { s.backendLabel = "Metal 4 NAX" }
         else if rawBe.contains("metal4") { s.backendLabel = "Metal 4" }
         else if rawBe.contains("metal3") { s.backendLabel = "Metal 3" }
+        else if rawBe.contains("inkling") { s.backendLabel = "Inkling Metal" }
         else { s.backendLabel = rawBe }
         s.hyprexActive = p.hyprex_active ?? false
         if let hx = p.hyprex {
@@ -334,6 +335,7 @@ final class MetricsPoller {
     static func shortenModel(_ name: String) -> String {
         let low = name.lowercased()
         if low.contains("nemochonk") || low.contains("mistral") { return "Mistral" }
+        if low.contains("inkling") { return "Inkling" }
         if low.contains("qwen") { return "Qwen" }
         if low.contains("glimmer") || low.contains("puli") { return "Glimmer" }
         if low.contains("gemma") { return "Gemma" }
