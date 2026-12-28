@@ -528,10 +528,16 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         std::size_t(eng->vocab_size) * (eng->dim / 64u) * 4u;
     const char* no_q3_draft = std::getenv("OXIL_M5_NO_Q3_DRAFT_HEAD");
     const std::uint64_t q3_budget_b = std::max(pin_b, (eff_ws > (1ULL << 30)) ? (eff_ws - (1ULL << 30)) : eff_ws);
+    // For GGML `lm_head`, only build the 3-bit shadow when weights exceed ~2 KB/row (`Q6_K`/`Q8_0`
+    // /`F16`/`BF16`): native `IQ3_S`/`Q4_K` already runs at `1.71-1.86 ms` with 0 extra RAM!
+    const bool ggml_lm_heavy =
+        (eng->lm_head.format == kM5GpuLinearGgml) &&
+        (oxil_ggml_row_bytes_cpu(eng->lm_head.meta, eng->dim) > 2048u);
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
-        eng->lm_head.format != kM5GpuLinearAffine && eng->lm_head.format != kM5GpuLinearGgml &&
+        eng->lm_head.format != kM5GpuLinearAffine &&
+        (eng->lm_head.format != kM5GpuLinearGgml || ggml_lm_heavy) &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
         ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));
@@ -543,7 +549,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       id<MTLBuffer> wq = [dev newBufferWithLength:q_bytes options:MTLResourceStorageModeShared];
       id<MTLBuffer> ws = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
       id<MTLBuffer> wb = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
-      if (wq && ws && wb) {
+      bool built = false;
+      if (wq && ws && wb && ggml_lm_heavy) {
+        built = m5_build_ggml_draft_lm_q3(*eng, dev, wq, ws, wb);
+      } else if (wq && ws && wb) {
         const auto& psos = mistral5_psos();
         auto& s = *eng->stream;
         s.begin();
@@ -597,6 +606,9 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           if (tmp_rset) { [tmp_rset removeAllAllocations]; [tmp_rset commit]; }
         }
 #endif
+        built = true;
+      }
+      if (built) {
         eng->draft_lm_q3_w = wq;
         eng->draft_lm_q3_s = ws;
         eng->draft_lm_q3_b = wb;

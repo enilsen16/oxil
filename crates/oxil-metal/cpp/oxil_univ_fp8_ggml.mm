@@ -465,9 +465,10 @@ void encode_univ_ggml_linear(
         stream.set_buffer(y, 2u);
         stream.set_bytes(&gp, sizeof(gp), 3u);
         if (fused_scaled) stream.set_buffer(lin.out_scale, 4u);
+        const std::uint32_t rows_per_tg = (gt == 144u) ? 16u : ((gt == 12u) ? 64u : 32u);
         stream.dispatch(
-            MTLSizeMake((lin.rows + 15u) / 16u, 1u, 1u),
-            MTLSizeMake((gt == 144u) ? 256u : 128u, 1u, 1u));
+            MTLSizeMake((lin.rows + rows_per_tg - 1u) / rows_per_tg, 1u, 1u),
+            MTLSizeMake(256u, 1u, 1u));
         if (fused_scaled) {
           if (lin.has_hadamard_512 && !in_rot_group) stream.barrier();
           return;
@@ -487,8 +488,8 @@ void encode_univ_ggml_linear(
       stream.set_buffer(y, 2u);
       stream.set_bytes(&gp, sizeof(gp), 3u);
       stream.dispatch(
-          MTLSizeMake((lin.rows + 3u) / 4u, (m + 3u) / 4u, 1u),
-          MTLSizeMake(128u, 1u, 1u));
+          MTLSizeMake((lin.rows + 31u) / 32u, (m + 3u) / 4u, 1u),
+          MTLSizeMake(256u, 1u, 1u));
     }
     finish_rot_and_out_scale();
     return;

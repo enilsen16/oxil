@@ -12,8 +12,8 @@ use crate::mistral5::{
 use crate::qwen4::prompt_lookup::SuffixLookup;
 
 /// Maximum trailing prompt tokens indexed into Mistral 5's online `SAM` prompt-copy drafter
-/// (`< 0.5 ms` build, `~2.5 MB` transient RAM, `0.0 ms` GPU draft cost on code edits / JSON).
-const M5_SAM_MAX_SEED_TOKENS: usize = 32_768;
+/// (`< 4 ms` build, `~10 MB` transient RAM, `0.0 ms` GPU draft cost on code edits / JSON).
+const M5_SAM_MAX_SEED_TOKENS: usize = 131_072;
 
 fn m5_sam_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();

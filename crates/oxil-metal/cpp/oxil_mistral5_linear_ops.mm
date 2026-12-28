@@ -398,9 +398,10 @@ void m5_encode_lm_head_argmax(
     std::uint32_t T,
     std::uint32_t V_scan) {
   const std::uint32_t eff_v = std::min<std::uint32_t>(V_scan, lm_head.out_dim);
+  const bool is_ggml = (lm_head.format == kM5GpuLinearGgml);
   const std::uint32_t n_blocks = m5_lm_head_argmax_blocks(eff_v, T, blk_v, blk_i);
   const M5LmHeadArgmaxParamsHost lhp{T, eff_v, lm_head.in_dim, n_blocks};
-  if (lm_head.format == kM5GpuLinearGgml) {
+  if (is_ggml) {
     m5_encode_ggml_lm_head_argmax(s, psos, x_buf, x_off, lm_head, blk_v, blk_i, T, eff_v, n_blocks);
   } else if (lm_head.format == 1u) {
     s.set_pipeline(psos.fp8_lm_head_argmax);
@@ -432,7 +433,7 @@ void m5_encode_lm_head_argmax(
     s.set_buffer(mk_buf(blk_i), 3u);
     s.set_bytes(&lhp, sizeof(lhp), 4u);
   }
-  s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+  s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(is_ggml ? 256u : 128u, 1u, 1u));
   s.barrier();
 
   const M5ArgmaxParamsHost ap{T, eff_v, n_blocks, 0u};

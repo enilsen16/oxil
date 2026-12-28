@@ -146,7 +146,13 @@ void oxil_metal_ggml_eval_linear(
 
     OxilCommandStream s(/*prefer_metal4=*/false, /*attach_weights=*/false);
     s.begin();
-    m5_encode_ggml_linear(s, psos, bx, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    if (t == 4u && psos.ggml.transpose_x4 != nil) {
+      m5_encode_ggml_transpose_x4(s, psos, bx, 0u, btw, 0u, k);
+      s.barrier();
+      m5_encode_linear_xt(s, psos, bx, 0u, btw, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    } else {
+      m5_encode_ggml_linear(s, psos, bx, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    }
     if (!out_argmax.empty() && t <= 4u) {
       const std::uint32_t nb = 64u;
       id<MTLBuffer> bv = [dev newBufferWithLength:std::size_t(t) * nb * sizeof(float)
@@ -157,7 +163,7 @@ void oxil_metal_ggml_eval_linear(
                                           options:MTLResourceStorageModeShared];
       s.barrier();
       m5_encode_ggml_lm_head_argmax(s, psos, bx, 0u, lin, bv, bi, t, n, nb);
-      s.dispatch(MTLSizeMake(nb, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake(nb, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
       struct ArgP { std::uint32_t T, V, n_blocks, pad0; };
       const ArgP ap{t, n, nb, 0u};
@@ -253,13 +259,13 @@ void oxil_metal_ggml_eval_moe(
       s.set_buffer(mk_vbuf(bx), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(beptrs), 2u); s.set_buffer(mk_vbuf(bmid), 3u);
       s.set_bytes(&mp, sizeof(mp), 4u);
-      s.dispatch(MTLSizeMake((inter_dim + 31u) / 32u, top_k, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((inter_dim + 127u) / 128u, top_k, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
       s.set_pipeline(tp2.moe_w2_par);
       s.set_buffer(mk_vbuf(bmid), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(bwts), 2u); s.set_buffer(mk_vbuf(beptrs), 3u);
       s.set_buffer(mk_vbuf(bslot), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
-      s.dispatch(MTLSizeMake((latent_dim + 7u) / 8u, top_k, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((latent_dim + 31u) / 32u, top_k, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
     } else if (t < 16u) {
       s.set_pipeline(psos.moe_bucket_compact);
