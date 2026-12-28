@@ -37,6 +37,17 @@ struct HyprexSplitPlan {
   std::uint64_t arena_bytes = 0u;
 };
 
+// State handed from `plan_split_layer` (Phase 1: pin HITs before GPU Pass 1) to
+// `load_split_misses` (Phase 2: fetch ONLY MISSes via F_NOCACHE QD=8 while GPU Pass 1 runs).
+struct HyprexSplitExecPlan {
+  std::uint32_t tiered_layer_idx = 0u;
+  std::uint64_t pinned_step_id = 0u;
+  std::uint32_t n_hits = 0u;
+  std::uint32_t n_misses = 0u;
+  bool bypass_shrank = false;
+  std::vector<std::uint32_t> miss_positions;
+};
+
 struct HyprexStatsSnapshot {
   bool active = false;
   std::uint32_t pinned_layers = 0u;
@@ -65,11 +76,13 @@ HyprexSplitPlan hyprex_plan_asymmetric_split(
 void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept;
 bool oxil_metal_hyprex_is_disabled() noexcept;
 std::uint64_t hyprex_policy_budget_bytes() noexcept;
+bool hyprex_split_pass_enabled() noexcept;
 
 #ifdef __OBJC__
 
 // Format-agnostic GPU-resident expert cache backed by chunked `StorageModeShared` MTLBuffer slabs
-// (respecting `device.maxBufferLength`), global decayed-LFU eviction, `PrefillBypass` protection,
+// (respecting `device.maxBufferLength`), 2-zone `HOT + STAGE` (Mira) admission/promotion,
+// PACER/H-OPT hint protection, `PrefillBypass` protection, Split-Pass HIT-first overlap APIs,
 // and 16 KiB-aligned `F_NOCACHE` parallel `pread` (zero OS page-cache pollution, zero swap).
 class HyprexArena {
  public:
@@ -98,14 +111,43 @@ class HyprexArena {
   // spawning async overlap I/O so residency updates never race with `bypass_slabs_`.
   bool maybe_shrink_bypass_on_decode() noexcept;
 
+  // PACER / H-OPT lookahead hint: protects `eids[0..n_eids-1]` in `tiered_layer_idx` from
+  // eviction for `horizon_steps` without issuing any speculative SSD reads.
+  void hint_future_experts(
+      std::uint32_t tiered_layer_idx,
+      const std::uint32_t* eids,
+      std::size_t n_eids,
+      std::uint64_t horizon_steps = 8u) noexcept;
+
   // Lock-free-I/O fast path for decode: returns `true` iff EVERY expert in `uniq_eids` is already
-  // resident in the Tier-1 arena (updating DLFU scores/hits and `out_gpu_addrs` in-place).
+  // resident in the Tier-1 arena (updating DLFU/HOT+STAGE scores/hits and `out_gpu_addrs` in-place).
   // Returns `false` with zero state mutations if at least one expert misses.
   bool try_resolve_hits_only(
       std::uint32_t tiered_layer_idx,
       const std::uint32_t* uniq_eids,
       std::size_t n_uniq,
       std::uint64_t* out_gpu_addrs) noexcept;
+
+  // Split-Pass Phase 1 (decode): checks `uniq_eids[0..n_uniq-1]`, pins EVERY resident HIT slot
+  // immediately (so Phase 2 MISS I/O can never overwrite any slot read by GPU Pass 1), updates
+  // HIT scores & `HOT+STAGE` promotions, fills `out_gpu_addrs[i]` + `out_is_hit[i]`, and records
+  // the exact MISS subset into `plan_out`.
+  void plan_split_layer(
+      std::uint32_t tiered_layer_idx,
+      const std::uint32_t* uniq_eids,
+      std::size_t n_uniq,
+      std::uint64_t* out_gpu_addrs,
+      std::uint8_t* out_is_hit,
+      HyprexSplitExecPlan& plan_out);
+
+  // Split-Pass Phase 2 (decode): fetches ONLY `plan.miss_positions` via `F_NOCACHE QD=8` into
+  // unpinned slots (100% memory-disjoint from pinned HIT slots in GPU Pass 1), commits directory
+  // mutations atomically, and fills `out_gpu_addrs[pos]` for each loaded MISS.
+  // Returns `true` if `PrefillBypass` allocated or reclaimed a slab (caller marks residency dirty).
+  bool load_split_misses(
+      const HyprexSplitExecPlan& plan,
+      const std::uint32_t* uniq_eids,
+      std::uint64_t* out_gpu_addrs);
 
   // Resolves `uniq_eids[0..n_uniq-1]` for `tiered_layer_idx`, loading any cache misses from SSD
   // via `F_NOCACHE` parallel aligned `pread` directly into `MTLBuffer.contents`.
@@ -121,6 +163,9 @@ class HyprexArena {
   const HyprexExpertSpec& spec(std::uint32_t tiered_layer_idx, std::uint32_t eid) const;
   HyprexStatsSnapshot stats() const noexcept;
   std::uint32_t arena_slots() const noexcept { return num_slots_; }
+  std::uint32_t hot_quota() const noexcept { return hot_quota_; }
+  std::uint32_t hot_slots_used() const noexcept { return hot_count_; }
+  bool legacy_evict_enabled() const noexcept { return legacy_evict_; }
   std::size_t slab_count() const noexcept { return slabs_.size(); }
   std::size_t bypass_slab_count() const noexcept { return bypass_slabs_.size(); }
 
@@ -179,6 +224,18 @@ class HyprexArena {
   bool ensure_bypass_capacity(std::uint32_t needed_slots);
   void execute_io_batch(const std::vector<IoTask>& tasks);
 
+  void maybe_decay_decode_scores() noexcept;
+  void record_hit_and_promote(std::size_t gidx, std::uint32_t slot, std::uint64_t pin_id) noexcept;
+  void select_eviction_victims(
+      std::size_t need, std::uint64_t pin_id, std::vector<std::uint32_t>& out_slots) const;
+  bool load_miss_subset(
+      std::uint32_t tiered_layer_idx,
+      const std::uint32_t* uniq_eids,
+      const std::vector<std::uint32_t>& miss_pos,
+      bool is_prefill,
+      std::uint64_t pin_id,
+      std::uint64_t* out_gpu_addrs);
+
   id<MTLDevice> dev_ = nil;
   std::vector<ShardFd> shard_fds_;
   std::uint32_t n_tiered_layers_ = 0u;
@@ -200,12 +257,18 @@ class HyprexArena {
   std::uint32_t bypass_total_slots_ = 0u;
   std::atomic<std::uint64_t> bypass_bytes_{0u};
 
-  // Global decayed-LFU directory over `n_tiered_layers_ * experts_per_layer_` logical experts.
+  // Global decayed-LFU + 2-zone `HOT+STAGE` + PACER/H-OPT directory.
   std::vector<std::int32_t> expert_to_slot_;
   std::vector<std::int32_t> slot_to_expert_;
   std::vector<float> scores_;
   std::vector<std::uint64_t> last_tick_;
   std::vector<std::uint64_t> pinned_step_;
+  std::vector<std::uint8_t> slot_zone_;       // 0 = STAGE (~20%), 1 = HOT (~80%)
+  std::vector<std::uint32_t> slot_hits_;      // hits while resident in current slot
+  std::vector<std::uint64_t> hint_until_step_;  // PACER/H-OPT eviction immunity horizon
+  std::uint32_t hot_quota_ = 0u;
+  std::uint32_t hot_count_ = 0u;
+  bool legacy_evict_ = false;
   std::uint32_t free_cursor_ = 0u;
   std::uint64_t step_id_ = 0u;
   std::uint64_t decode_ticks_ = 0u;

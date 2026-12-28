@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -51,10 +50,10 @@ std::size_t effective_io_workers() noexcept {
   }
   return cached_qd.load(std::memory_order_relaxed);
 }
+
 constexpr std::uint64_t kDefaultMaxSlab = 1ULL << 30;  // 1 GiB slabs (well below maxBufferLength)
 constexpr std::uint64_t kDefaultBypassSlab = 256ULL << 20;
 constexpr std::uint64_t kBypassShrinkThreshold = 256ULL << 20;
-constexpr float kDlfuDecay16 = 0.92292976f;       // 0.995^16 applied every 16 decode steps
 
 inline std::size_t align64(std::size_t n) noexcept {
   return (n + 63u) & ~std::size_t(63u);
@@ -123,7 +122,7 @@ HyprexSplitPlan hyprex_plan_asymmetric_split(
     return plan;
   }
 
-  // Empirical Step 0B law: keep at least ~33% of experts per tiered layer in the global DLFU pool
+  // Empirical Step 0B law: keep at least ~33% of experts per tiered layer in the global pool
   // (`168/512` for Mistral 5) so Zipfian tail layers sustain 90-97% hit rates without thrashing,
   // and pin the maximum number of high-entropy early MoE layers `0..P-1` 100% resident in RAM.
   const std::uint64_t E = experts_per_layer;
@@ -214,7 +213,8 @@ HyprexArena::HyprexArena(
   slot_stride_ = align64(max_slot);
 
   const std::uint64_t hw_half = static_cast<std::uint64_t>(dev_.maxBufferLength) / 2ULL;
-  const std::uint64_t default_cap = std::min<std::uint64_t>(kDefaultMaxSlab, std::max<std::uint64_t>(hw_half, slot_stride_));
+  const std::uint64_t default_cap = std::min<std::uint64_t>(
+      kDefaultMaxSlab, std::max<std::uint64_t>(hw_half, slot_stride_));
   max_slab_bytes_ = (max_slab_bytes_override > 0ULL)
       ? std::max<std::uint64_t>(max_slab_bytes_override, slot_stride_)
       : default_cap;
@@ -227,11 +227,21 @@ HyprexArena::HyprexArena(
         @"oxil.hyprex.slab");
   }
 
+  const char* leg_env = std::getenv("OXIL_HYPREX_LEGACY_EVICT");
+  legacy_evict_ = (leg_env != nullptr && leg_env[0] != '\0' && leg_env[0] != '0');
+  hot_quota_ = (!legacy_evict_ && num_slots_ >= 4u)
+      ? std::min<std::uint32_t>((num_slots_ * 80u) / 100u, num_slots_ - 1u)
+      : 0u;
+  hot_count_ = 0u;
+
   expert_to_slot_.assign(total_experts, -1);
   slot_to_expert_.assign(num_slots_, -1);
   scores_.assign(total_experts, 0.0f);
   last_tick_.assign(total_experts, 0u);
   pinned_step_.assign(num_slots_, 0u);
+  slot_zone_.assign(num_slots_, 0u);
+  slot_hits_.assign(num_slots_, 0u);
+  hint_until_step_.assign(total_experts, 0u);
 }
 
 HyprexArena::~HyprexArena() {
@@ -309,7 +319,8 @@ bool HyprexArena::ensure_bypass_capacity(std::uint32_t needed_slots) {
   while (bypass_total_slots_ < needed_slots) {
     const std::uint32_t rem = needed_slots - bypass_total_slots_;
     const std::uint32_t cnt = std::min<std::uint32_t>(
-        bypass_slots_per_slab_, std::max<std::uint32_t>(rem, std::min<std::uint32_t>(16u, bypass_slots_per_slab_)));
+        bypass_slots_per_slab_,
+        std::max<std::uint32_t>(rem, std::min<std::uint32_t>(16u, bypass_slots_per_slab_)));
     const std::size_t bytes = std::size_t(cnt) * slot_stride_;
     id<MTLBuffer> buf = [dev_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!buf) {
@@ -431,240 +442,6 @@ bool HyprexArena::maybe_shrink_bypass_on_decode() noexcept {
   return false;
 }
 
-bool HyprexArena::try_resolve_hits_only(
-    std::uint32_t tiered_layer_idx,
-    const std::uint32_t* uniq_eids,
-    std::size_t n_uniq,
-    std::uint64_t* out_gpu_addrs) noexcept {
-  if (tiered_layer_idx >= n_tiered_layers_) return false;
-  if (n_uniq == 0u) return true;
-  const std::size_t layer_base = std::size_t(tiered_layer_idx) * std::size_t(experts_per_layer_);
-  for (std::size_t i = 0u; i < n_uniq; ++i) {
-    const std::uint32_t eid = uniq_eids[i];
-    if (eid >= experts_per_layer_ || expert_to_slot_[layer_base + eid] < 0) {
-      return false;
-    }
-  }
-  ++step_id_;
-  ++decode_ticks_;
-  if ((decode_ticks_ & 15u) == 0u) {
-    for (float& sc : scores_) sc *= kDlfuDecay16;
-  }
-  for (std::size_t i = 0u; i < n_uniq; ++i) {
-    const std::size_t gidx = layer_base + uniq_eids[i];
-    scores_[gidx] += 1.0f;
-    last_tick_[gidx] = step_id_;
-    const std::uint32_t slot = static_cast<std::uint32_t>(expert_to_slot_[gidx]);
-    pinned_step_[slot] = step_id_;
-    const std::uint32_t si = slot / slots_per_slab_;
-    const std::uint32_t li = slot % slots_per_slab_;
-    out_gpu_addrs[i] = slabs_[si].gpu_addr + std::uint64_t(li) * slot_stride_;
-  }
-  hits_.fetch_add(n_uniq, std::memory_order_relaxed);
-  return true;
-}
-
-bool HyprexArena::resolve_layer(
-    std::uint32_t tiered_layer_idx,
-    const std::uint32_t* uniq_eids,
-    std::size_t n_uniq,
-    bool is_prefill,
-    std::uint64_t* out_gpu_addrs) {
-  if (tiered_layer_idx >= n_tiered_layers_) {
-    throw std::runtime_error("oxil-hyprex: tiered_layer_idx out of range");
-  }
-  if (n_uniq == 0u) return false;
-
-  // Reclaim large cold-prefill `PrefillBypass` slabs (> 256 MiB) as soon as decode resumes.
-  const bool bypass_shrank = !is_prefill && maybe_shrink_bypass_on_decode();
-  bool bypass_changed = bypass_shrank;
-
-  ++step_id_;
-  if (!is_prefill) {
-    ++decode_ticks_;
-    if ((decode_ticks_ & 15u) == 0u) {
-      for (float& sc : scores_) sc *= kDlfuDecay16;
-    }
-  }
-
-  const std::size_t layer_base = std::size_t(tiered_layer_idx) * std::size_t(experts_per_layer_);
-  std::vector<std::uint32_t> miss_pos;
-  miss_pos.reserve(n_uniq);
-  std::uint64_t step_hits = 0u;
-
-  // Pass 1: Pin every currently resident HIT for this layer so miss admissions never evict them.
-  for (std::size_t i = 0u; i < n_uniq; ++i) {
-    const std::uint32_t eid = uniq_eids[i];
-    if (eid >= experts_per_layer_) {
-      throw std::runtime_error("oxil-hyprex: expert id out of range");
-    }
-    const std::size_t gidx = layer_base + eid;
-    if (!is_prefill) {
-      scores_[gidx] += 1.0f;
-      last_tick_[gidx] = step_id_;
-    }
-    const std::int32_t slot = expert_to_slot_[gidx];
-    if (slot >= 0) {
-      pinned_step_[static_cast<std::size_t>(slot)] = step_id_;
-      const std::uint32_t si = static_cast<std::uint32_t>(slot) / slots_per_slab_;
-      const std::uint32_t li = static_cast<std::uint32_t>(slot) % slots_per_slab_;
-      out_gpu_addrs[i] = slabs_[si].gpu_addr + std::uint64_t(li) * slot_stride_;
-      ++step_hits;
-    } else {
-      miss_pos.push_back(static_cast<std::uint32_t>(i));
-    }
-  }
-
-  if (step_hits > 0u) hits_.fetch_add(step_hits, std::memory_order_relaxed);
-  if (miss_pos.empty()) return bypass_changed;
-  misses_.fetch_add(miss_pos.size(), std::memory_order_relaxed);
-
-  // Pass 2 (Transactional Plan): Choose arena or `PrefillBypass` slots WITHOUT mutating the
-  // cache directory yet. If bypass allocation or F_NOCACHE I/O fails, no unpopulated expert is
-  // ever marked resident!
-  const bool allow_evict = !is_prefill;
-  const bool allow_free_fill = (!is_prefill || decode_ticks_ == 0u);
-
-  struct PlannedLoad {
-    std::uint32_t pos;
-    std::uint32_t slot;
-    std::uint32_t new_gidx;
-    std::int32_t old_gidx;
-  };
-  std::vector<PlannedLoad> arena_loads;
-  arena_loads.reserve(miss_pos.size());
-  std::vector<std::uint32_t> bypass_miss_indices;
-
-  std::uint32_t next_free = free_cursor_;
-  std::size_t m_idx = 0u;
-  if (allow_free_fill) {
-    while (m_idx < miss_pos.size() && next_free < num_slots_) {
-      const std::uint32_t pos = miss_pos[m_idx++];
-      const std::uint32_t eid = uniq_eids[pos];
-      const std::uint32_t slot = next_free++;
-      arena_loads.push_back(PlannedLoad{
-          pos, slot, static_cast<std::uint32_t>(layer_base + eid), -1});
-    }
-  }
-
-  // Remaining misses: evict lowest-(score, last_tick) unpinned previously-used slots on decode.
-  const std::size_t rem_misses = miss_pos.size() - m_idx;
-  if (rem_misses > 0u) {
-    if (allow_evict && free_cursor_ > 0u) {
-      struct Victim {
-        float score;
-        std::uint64_t tick;
-        std::uint32_t slot;
-      };
-      std::vector<Victim> cands;
-      cands.reserve(free_cursor_);
-      for (std::uint32_t s = 0u; s < free_cursor_; ++s) {
-        if (pinned_step_[s] == step_id_) continue;
-        const std::int32_t old_g = slot_to_expert_[s];
-        const float sc = (old_g >= 0) ? scores_[static_cast<std::size_t>(old_g)] : -1.0f;
-        const std::uint64_t tk = (old_g >= 0) ? last_tick_[static_cast<std::size_t>(old_g)] : 0u;
-        cands.push_back(Victim{sc, tk, s});
-      }
-      const std::size_t take = std::min<std::size_t>(rem_misses, cands.size());
-      if (take > 0u) {
-        auto cmp = [](const Victim& a, const Victim& b) {
-          return (a.score != b.score) ? (a.score < b.score) : (a.tick < b.tick);
-        };
-        if (take < cands.size()) {
-          std::nth_element(
-              cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take), cands.end(), cmp);
-        }
-        for (std::size_t k = 0u; k < take; ++k) {
-          const std::uint32_t slot = cands[k].slot;
-          const std::uint32_t pos = miss_pos[m_idx++];
-          const std::uint32_t eid = uniq_eids[pos];
-          arena_loads.push_back(PlannedLoad{
-              pos, slot, static_cast<std::uint32_t>(layer_base + eid), slot_to_expert_[slot]});
-        }
-      }
-    }
-    while (m_idx < miss_pos.size()) {
-      bypass_miss_indices.push_back(miss_pos[m_idx++]);
-    }
-  }
-
-  if (!bypass_miss_indices.empty()) {
-    if (ensure_bypass_capacity(static_cast<std::uint32_t>(bypass_miss_indices.size()))) {
-      bypass_changed = true;
-    }
-    prefill_bypass_loads_.fetch_add(bypass_miss_indices.size(), std::memory_order_relaxed);
-  }
-
-  // Pass 3: Flatten all sub-tensor I/O tasks and execute in parallel with F_NOCACHE QD=8.
-  std::vector<IoTask> tasks;
-  tasks.reserve((arena_loads.size() + bypass_miss_indices.size()) * 4u);
-
-  auto enqueue_expert = [&](std::uint32_t pos, std::uint8_t* dst_host, std::uint64_t dst_gpu) {
-    out_gpu_addrs[pos] = dst_gpu;
-    const auto& sp = specs_[layer_base + uniq_eids[pos]];
-    for (std::uint32_t k = 0u; k < sp.n_sub; ++k) {
-      const auto& sub = sp.subs[k];
-      const auto& sf = shard_fds_[sub.shard_idx];
-      tasks.push_back(IoTask{
-          sf.fd,
-          sub.file_off,
-          sf.file_size,
-          sub.bytes,
-          dst_host + sub.dst_off,
-      });
-    }
-  };
-
-  for (const auto& pl : arena_loads) {
-    const std::uint32_t si = pl.slot / slots_per_slab_;
-    const std::uint32_t li = pl.slot % slots_per_slab_;
-    const std::size_t byte_off = std::size_t(li) * slot_stride_;
-    enqueue_expert(pl.pos, slabs_[si].host_ptr + byte_off, slabs_[si].gpu_addr + byte_off);
-  }
-
-  // Locate each bypass slot across chunked `bypass_slabs_` (slabs may have varying slot counts).
-  std::size_t b_slab = 0u;
-  std::uint32_t b_local = 0u;
-  for (std::uint32_t pos : bypass_miss_indices) {
-    while (b_slab < bypass_slabs_.size() && b_local >= bypass_slabs_[b_slab].slot_count) {
-      ++b_slab;
-      b_local = 0u;
-    }
-    const std::size_t byte_off = std::size_t(b_local) * slot_stride_;
-    enqueue_expert(
-        pos,
-        bypass_slabs_[b_slab].host_ptr + byte_off,
-        bypass_slabs_[b_slab].gpu_addr + byte_off);
-    ++b_local;
-  }
-
-  try {
-    execute_io_batch(tasks);
-  } catch (...) {
-    // Rollback: any evicted victim slot whose bytes may have been overwritten is invalidated;
-    // newly planned experts are never marked resident.
-    for (const auto& pl : arena_loads) {
-      if (pl.old_gidx >= 0) {
-        expert_to_slot_[static_cast<std::size_t>(pl.old_gidx)] = -1;
-        slot_to_expert_[pl.slot] = -1;
-      }
-    }
-    throw;
-  }
-
-  // Commit directory mutations ONLY after every sub-tensor pread succeeded.
-  free_cursor_ = next_free;
-  for (const auto& pl : arena_loads) {
-    if (pl.old_gidx >= 0) {
-      expert_to_slot_[static_cast<std::size_t>(pl.old_gidx)] = -1;
-    }
-    expert_to_slot_[pl.new_gidx] = static_cast<std::int32_t>(pl.slot);
-    slot_to_expert_[pl.slot] = static_cast<std::int32_t>(pl.new_gidx);
-    pinned_step_[pl.slot] = step_id_;
-  }
-  return bypass_changed;
-}
-
 HyprexStatsSnapshot HyprexArena::stats() const noexcept {
   return HyprexStatsSnapshot{
       .active = true,
@@ -691,6 +468,12 @@ bool oxil_metal_hyprex_is_disabled() noexcept {
   if (g_hyprex_cli_disabled.load(std::memory_order_relaxed)) return true;
   const char* v = std::getenv("OXIL_NO_HYPREX");
   return v && v[0] != '\0' && v[0] != '0';
+}
+
+bool hyprex_split_pass_enabled() noexcept {
+  const char* v = std::getenv("OXIL_HYPREX_SPLIT_PASS");
+  if (!v || v[0] == '\0') return true;
+  return v[0] != '0';
 }
 
 std::uint64_t hyprex_policy_budget_bytes() noexcept {

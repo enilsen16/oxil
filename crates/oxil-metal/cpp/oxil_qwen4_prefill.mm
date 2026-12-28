@@ -775,8 +775,8 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
     if (kick_end > 0u && !both_m4) body_stream.wait_for(kick_stream);
     body_stream.commit_and_wait();
     if (kick_end > 0u) kick_stream.wait_and_check_committed();
-    stream_guard.armed = false;
-    rt.transient_res.clear_step();
+    if (rt.hyprex_aux_m4 && !OxilContext::instance().m4_poisoned()) rt.hyprex_aux_m4->wait_and_check_committed();
+    stream_guard.armed = false; rt.transient_res.clear_step();
 
     Qwen4StepOut out;
     if (argmax_count > 0u) {

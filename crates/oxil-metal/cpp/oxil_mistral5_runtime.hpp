@@ -329,11 +329,12 @@ struct Mistral5EngineImpl {
   std::uint32_t next_slot_id = 1;
   std::uint32_t mtp_recent_high_tok = 0;
 
-  // HYPREX v1 tiered expert cache (`nullptr` when full model fits in RAM -> 0% overhead).
+  // HYPREX v2 tiered expert cache (`nullptr` when full model fits in RAM -> 0% overhead).
   bool hyprex_tight_dense = false;
   std::uint64_t hyprex_resident_weight_bytes = 0;
   std::unique_ptr<HyprexArena> hyprex;
   std::unique_ptr<OxilCommandStream> hyprex_aux_stream;
+  id<MTLBuffer> hyprex_split_buf = nil;  // 128 KiB disjoint Pass1/Pass2 eptrs + dedup buckets
 
   // Shared step-transient buffers (reused across slots on single stream)
   id<MTLBuffer> tok_id_buf = nil;        // [512] uint32

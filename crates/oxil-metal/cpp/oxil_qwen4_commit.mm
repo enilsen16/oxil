@@ -183,11 +183,17 @@ OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
   return *taps_m4;
 }
 
+OxilCommandStream& Qwen4Runtime::ensure_hyprex_aux_m4() {
+  if (!hyprex_aux_m4) hyprex_aux_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
+  return *hyprex_aux_m4;
+}
+
 void Qwen4Runtime::wait_commit() {
   // Lifetime law: after an abandonment/timeout the poisoned Metal 4 streams are never waited again
   // and transient allocations stay quarantined; the Metal 3 `commit_m3` drain still runs so
   // demoted work completes normally.
   const bool poisoned = OxilContext::instance().m4_poisoned();
+  if (hyprex_aux_m4 && !poisoned) hyprex_aux_m4->wait_and_check_committed();
   if (taps_m4 && !poisoned) taps_m4->wait_and_check_committed();
   if (commit_m3) commit_m3->wait_and_check_committed();
   if (commit_m4 && !poisoned) commit_m4->wait_and_check_committed();
@@ -325,6 +331,7 @@ void Qwen4Runtime::attach_transient_residency(
   if (body_m4) body_m4->collect_internal_buffers(stable);
   if (commit_m4) commit_m4->collect_internal_buffers(stable);
   if (taps_m4) taps_m4->collect_internal_buffers(stable);
+  if (hyprex_aux_m4) hyprex_aux_m4->collect_internal_buffers(stable);
   if (g_qsa_k_idx_epoch == OxilContext::instance().weight_residency_epoch()) {
     for (std::uint64_t raw : g_qsa_k_idx_ln_bufs) push_raw(stable, raw);
   }

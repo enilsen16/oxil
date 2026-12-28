@@ -186,7 +186,7 @@ void populate_scratch_residency(
   add(eng.tok_id_buf); add(eng.logits_buf);
   if (eng.sample_arena) { add(eng.sample_arena->private_buf()); add(eng.sample_arena->shared_buf()); }
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
-  add(eng.scratch_buf); add(eng.dsa_scores_buf);
+  add(eng.scratch_buf); add(eng.dsa_scores_buf); add(eng.hyprex_split_buf);
   if (eng.hyprex) {
     std::vector<id<MTLBuffer>> bp;
     eng.hyprex->append_bypass_buffers(bp);

@@ -69,7 +69,7 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
 #endif
     stages.clear(); blocks.clear(); mtp = M5GpuMtp{}; lm_head = M5GpuLinear{};
     wide_readout_logit = M5BufRef{}; final_norm = M5BufRef{};
-    mtp_weight_bufs.clear(); slots.clear(); active_small_slab = nil; hyprex.reset();
+    mtp_weight_bufs.clear(); slots.clear(); active_small_slab = nil; hyprex_split_buf = nil; hyprex.reset();
     ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear(); sh.straddle_bufs.clear();
@@ -497,6 +497,11 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->stream = std::make_unique<OxilCommandStream>(
         prefer_m4, /*attach_weights=*/false, /*allow_nax_mode=*/1);
     eng->use_metal4 = eng->stream->using_metal4();
+    if (eng->hyprex) {
+      eng->hyprex_split_buf =
+          [dev newBufferWithLength:131072u options:MTLResourceStorageModeShared];
+      if (eng->hyprex_split_buf) eng->hyprex_split_buf.label = @"oxil.m5.hyprex.split";
+    }
     if (eng->hyprex && eng->use_metal4) {
       eng->hyprex_aux_stream = std::make_unique<OxilCommandStream>(
           true, /*attach_weights=*/false, /*allow_nax_mode=*/1);
