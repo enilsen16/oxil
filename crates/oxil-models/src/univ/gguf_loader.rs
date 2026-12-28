@@ -6,9 +6,114 @@ use std::path::Path;
 use oxil_metal::univ::{UnivBufDesc, UnivDFlashDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc};
 
 use crate::ModelError;
-use crate::gguf::{GgmlType, GgufCatalog, GgufTensorLoc};
+use crate::gguf::{GgmlType, GgufCatalog, GgufTensorLoc, f16_bits_to_f32};
 use crate::univ::loader::{build_dflash_desc, compact_referenced_shards};
 use crate::univ::spec::UniversalConfig;
+
+fn verify_sylvester_hadamard_512(catalog: &GgufCatalog, name: &str) -> Result<(), ModelError> {
+    let loc = catalog.require(name)?;
+    let shape = loc.info.row_major_shape();
+    if shape != [512, 512] {
+        return Err(ModelError::InvalidShape(format!(
+            "GGUF Hadamard tensor '{name}' has shape {shape:?}, expected [512, 512]"
+        )));
+    }
+    let raw = catalog.tensor_bytes(name)?;
+    let inv_sqrt_512 = 1.0f32 / 512.0f32.sqrt();
+    match loc.info.ggml_type {
+        GgmlType::F16 => {
+            if raw.len() < 512 * 512 * 2 {
+                return Err(ModelError::InvalidShape(format!(
+                    "GGUF Hadamard tensor '{name}' truncated"
+                )));
+            }
+            for r in 0..512usize {
+                for c in 0..512usize {
+                    let off = (r * 512 + c) * 2;
+                    let val = f16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+                    let sign = if ((r & c).count_ones() & 1) != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    if (val - sign * inv_sqrt_512).abs() > 1e-4 {
+                        return Err(ModelError::UnsupportedFormat(format!(
+                            "GGUF Hadamard tensor '{name}' is not normalized Sylvester H_512 at ({r},{c})"
+                        )));
+                    }
+                }
+            }
+        }
+        GgmlType::F32 => {
+            if raw.len() < 512 * 512 * 4 {
+                return Err(ModelError::InvalidShape(format!(
+                    "GGUF Hadamard tensor '{name}' truncated"
+                )));
+            }
+            for r in 0..512usize {
+                for c in 0..512usize {
+                    let off = (r * 512 + c) * 4;
+                    let val =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let sign = if ((r & c).count_ones() & 1) != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    if (val - sign * inv_sqrt_512).abs() > 1e-4 {
+                        return Err(ModelError::UnsupportedFormat(format!(
+                            "GGUF Hadamard tensor '{name}' is not normalized Sylvester H_512 at ({r},{c})"
+                        )));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF Hadamard tensor '{name}' has unsupported dtype {}",
+                other.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn attach_rotation(
+    catalog: &GgufCatalog,
+    lin: &mut UnivLinearDesc,
+    stem: &str,
+    has_rot: bool,
+) -> Result<(), ModelError> {
+    if !lin.present || !has_rot {
+        return Ok(());
+    }
+    if !lin.cols.is_multiple_of(512) {
+        return Err(ModelError::InvalidShape(format!(
+            "rotated GGUF linear '{stem}' cols={} is not a multiple of 512",
+            lin.cols
+        )));
+    }
+    if let Some(loc) = catalog.get(&format!("{stem}.in_scale")) {
+        if loc.info.ggml_type != GgmlType::F32 {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF scale '{stem}.in_scale' must be F32, got {}",
+                loc.info.ggml_type.name()
+            )));
+        }
+        lin.in_scale = loc_to_buf_desc(loc)?;
+    }
+    if let Some(loc) = catalog.get(&format!("{stem}.out_scale")) {
+        if loc.info.ggml_type != GgmlType::F32 {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF scale '{stem}.out_scale' must be F32, got {}",
+                loc.info.ggml_type.name()
+            )));
+        }
+        lin.out_scale = loc_to_buf_desc(loc)?;
+    }
+    lin.has_hadamard_512 = true;
+    Ok(())
+}
 
 #[allow(clippy::cast_possible_truncation)]
 fn loc_to_buf_desc(loc: &GgufTensorLoc) -> Result<UnivBufDesc, ModelError> {
@@ -85,6 +190,7 @@ fn loc_to_linear_desc(
             scale_dtype: 0,
             is_f16: ty == GgmlType::F16,
             present: true,
+            ..Default::default()
         });
     }
     Ok(UnivLinearDesc {
@@ -105,6 +211,7 @@ fn loc_to_linear_desc(
         scale_dtype: 0,
         is_f16: false,
         present: true,
+        ..Default::default()
     })
 }
 
@@ -149,16 +256,43 @@ pub fn build_univ_gguf_init_desc(
     let q_dim = cfg.num_heads * cfg.head_dim;
     let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
-    let embed_tokens = req_lin("token_embd.weight", v, h)?;
+    let mut embed_tokens = req_lin("token_embd.weight", v, h)?;
+    if catalog.get("token_embd.hadamard").is_some() {
+        verify_sylvester_hadamard_512(catalog, "token_embd.hadamard")?;
+        attach_rotation(catalog, &mut embed_tokens, "token_embd", true)?;
+    }
     let final_norm = req_buf("output_norm.weight")?;
-    let lm_head = match catalog.get("output.weight") {
+    let mut lm_head = match catalog.get("output.weight") {
         Some(loc) => loc_to_linear_desc(loc, v, h)?,
         None => embed_tokens,
     };
+    if catalog.get("output.hadamard").is_some() {
+        verify_sylvester_hadamard_512(catalog, "output.hadamard")?;
+        attach_rotation(catalog, &mut lm_head, "output", true)?;
+    }
 
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for (i, sched) in cfg.layer_schedule.iter().enumerate() {
         let lp = |stem: &str| format!("blk.{i}.{stem}.weight");
+        let lrot_name = format!("blk.{i}.attn_q.hadamard");
+        let layer_rot = if catalog.get(&lrot_name).is_some() {
+            verify_sylvester_hadamard_512(catalog, &lrot_name)?;
+            true
+        } else {
+            false
+        };
+        let req_rot =
+            |stem: &str, rows: usize, cols: usize| -> Result<UnivLinearDesc, ModelError> {
+                let mut lin = req_lin(&lp(stem), rows, cols)?;
+                attach_rotation(catalog, &mut lin, &format!("blk.{i}.{stem}"), layer_rot)?;
+                Ok(lin)
+            };
+        let opt_rot =
+            |stem: &str, rows: usize, cols: usize| -> Result<UnivLinearDesc, ModelError> {
+                let mut lin = opt_lin(&lp(stem), rows, cols)?;
+                attach_rotation(catalog, &mut lin, &format!("blk.{i}.{stem}"), layer_rot)?;
+                Ok(lin)
+            };
         let input_norm = req_buf(&lp("attn_norm"))?;
         let post_attn_norm = opt_buf(&lp("post_attention_norm"))?;
         let pre_ffn_norm = req_buf(&lp("ffn_norm"))?;
@@ -175,16 +309,16 @@ pub fn build_univ_gguf_init_desc(
             post_attn_norm,
             pre_ffn_norm,
             post_ffn_norm,
-            q_proj: req_lin(&lp("attn_q"), q_dim, h)?,
-            k_proj: req_lin(&lp("attn_k"), kv_dim, h)?,
-            v_proj: req_lin(&lp("attn_v"), kv_dim, h)?,
-            o_proj: req_lin(&lp("attn_output"), h, q_dim)?,
-            attn_gate_proj: opt_lin(&lp("attn_gate"), q_dim, h)?,
+            q_proj: req_rot("attn_q", q_dim, h)?,
+            k_proj: req_rot("attn_k", kv_dim, h)?,
+            v_proj: req_rot("attn_v", kv_dim, h)?,
+            o_proj: req_rot("attn_output", h, q_dim)?,
+            attn_gate_proj: opt_rot("attn_gate", q_dim, h)?,
             q_norm: opt_buf(&lp("attn_q_norm"))?,
             k_norm: opt_buf(&lp("attn_k_norm"))?,
-            gate_proj: req_lin(&lp("ffn_gate"), inter, h)?,
-            up_proj: req_lin(&lp("ffn_up"), inter, h)?,
-            down_proj: req_lin(&lp("ffn_down"), h, inter)?,
+            gate_proj: req_rot("ffn_gate", inter, h)?,
+            up_proj: req_rot("ffn_up", inter, h)?,
+            down_proj: req_rot("ffn_down", h, inter)?,
             rope_theta: sched.rope_theta,
             sliding_window: sched.sliding_window,
             is_sliding: sched.is_sliding,

@@ -136,6 +136,7 @@ fn resolve_linear(
             scale_dtype,
             is_f16: false,
             present: true,
+            ..Default::default()
         });
     }
     if let (Some(s), Some(b)) = (
@@ -172,6 +173,7 @@ fn resolve_linear(
             scale_dtype: 0,
             is_f16: s.dtype == "F16",
             present: true,
+            ..Default::default()
         })
     } else {
         Some(UnivLinearDesc {
@@ -192,6 +194,7 @@ fn resolve_linear(
             scale_dtype: 0,
             is_f16: w.dtype == "F16",
             present: true,
+            ..Default::default()
         })
     }
 }
@@ -345,6 +348,8 @@ fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
                 f(&mut l.s_shard);
                 f(&mut l.b_shard);
             }
+            visit_buf(&mut l.in_scale, f);
+            visit_buf(&mut l.out_scale, f);
         }
     }
     visit_lin(&mut desc.embed_tokens, &mut f);

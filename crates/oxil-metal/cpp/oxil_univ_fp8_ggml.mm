@@ -7,6 +7,7 @@
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 #include "shaders/univ_ggml_embed.hpp"
+#include "shaders/univ_hadamard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,43 @@ namespace oxil::metal {
 namespace {
 
 constexpr std::size_t kUnivGgmlTileWBytes = 24ULL << 20;  // 24 MiB reusable BF16 weight tile
+constexpr std::size_t kUnivHadamardXBytes = 44ULL << 20;  // 44 MiB reusable rotated activation + prescale scratch
+
+struct UnivHadamardParamsHost {
+  std::uint32_t M, K, has_in_scale, scale_after;
+};
+
+struct UnivOutScaleParamsHost {
+  std::uint32_t M, N, pad0, pad1;
+};
+
+struct UnivWeightlessNormParamsHost {
+  std::uint32_t M, H;
+  float eps;
+  std::uint32_t pad0;
+};
+
+struct UnivHadamardPsos {
+  id<MTLComputePipelineState> fwht512 = nil;
+  id<MTLComputePipelineState> mul_out_scale = nil;
+  id<MTLComputePipelineState> weightless_rmsnorm = nil;
+};
+
+const UnivHadamardPsos& get_univ_hadamard_psos() {
+  static const UnivHadamardPsos kPsos = []() {
+    auto& ctx = OxilContext::instance();
+    const bool bf16_hw = ctx.caps().has_metal32_bfloat;
+    const std::uint32_t lv = bf16_hw ? 32u : 31u;
+    const std::string tag = bf16_hw ? "_bf16" : "_swbf16";
+    const std::string src = build_univ_hadamard_source(bf16_hw);
+    UnivHadamardPsos p;
+    p.fwht512 = ctx.get_pipeline("univ_in_scale_fwht512_v1" + tag, src.c_str(), "univ_in_scale_fwht512", lv);
+    p.mul_out_scale = ctx.get_pipeline("univ_mul_out_scale_v1" + tag, src.c_str(), "univ_mul_out_scale", lv);
+    p.weightless_rmsnorm = ctx.get_pipeline("univ_weightless_rmsnorm_v1" + tag, src.c_str(), "univ_weightless_rmsnorm_inplace", lv);
+    return p;
+  }();
+  return kPsos;
+}
 
 struct UnivGgmlLinearParamsHost {
   std::uint32_t T, N, K, ggml_type, apply_relu2, out_f32;
@@ -266,6 +304,36 @@ UnivGpuLinear finish_univ_ggml_linear(
   return out;
 }
 
+void univ_attach_rotation_scales(
+    UnivEngineImpl& eng, id<MTLDevice> dev, const UnivLinearDesc& d,
+    const BufRef& in_sc, const BufRef& out_sc, UnivGpuLinear& out) {
+  if (!d.has_hadamard_512 && !d.in_scale.present && !d.out_scale.present) return;
+  (void)get_univ_hadamard_psos();
+  if (d.has_hadamard_512) {
+    if ((d.cols % 512u) != 0u) {
+      throw std::runtime_error("oxil-metal univ: rotated linear cols must be a multiple of 512");
+    }
+    if (!eng.hadamard_x_buf) {
+      eng.hadamard_x_buf = [dev newBufferWithLength:kUnivHadamardXBytes
+                                            options:MTLResourceStorageModePrivate];
+      if (!eng.hadamard_x_buf) {
+        throw std::runtime_error("oxil-metal univ: 24 MiB Hadamard scratch alloc failed");
+      }
+      eng.owned_bufs.push_back(eng.hadamard_x_buf);
+    }
+    out.rot_buf = OxilArena::wrap(eng.hadamard_x_buf, 0u, kUnivHadamardXBytes);
+    out.has_hadamard_512 = true;
+  }
+  if (d.in_scale.present) {
+    out.in_scale = in_sc;
+    out.has_in_scale = true;
+  }
+  if (d.out_scale.present) {
+    out.out_scale = out_sc;
+    out.has_out_scale = true;
+  }
+}
+
 UnivGpuNorm map_univ_f32_norm_to_bf16(
     std::vector<UnivShardMap>& shards,
     id<MTLDevice> dev,
@@ -319,23 +387,66 @@ void encode_univ_ggml_linear(
     const BufRef& y,
     std::uint32_t m,
     const BufRef* prescaled_x,
-    const BufRef* prescaled_unscale) {
+    const BufRef* prescaled_unscale,
+    const BufRef* pre_rot_x) {
+  BufRef x_eff = x;
+  const BufRef* px_eff = prescaled_x;
+  const BufRef* pu_eff = prescaled_unscale;
+  const bool in_rot_group = (pre_rot_x != nullptr);
+  const std::uint64_t rot_bytes = std::uint64_t(m) * std::uint64_t(lin.cols) * 2ULL;
+  if (in_rot_group) {
+    x_eff = *pre_rot_x;
+    px_eff = nullptr;
+    pu_eff = nullptr;
+  } else if (lin.has_hadamard_512) {
+    if (lin.rot_buf.mtl_buf == 0u || rot_bytes > kUnivHadamardXBytes) {
+      throw std::runtime_error("oxil-metal univ: rotated activation exceeds 44 MiB Hadamard scratch");
+    }
+    const auto& hp = get_univ_hadamard_psos();
+    const UnivHadamardParamsHost hparams{m, lin.cols, lin.has_in_scale ? 1u : 0u, 0u};
+    stream.set_pipeline(hp.fwht512);
+    stream.set_buffer(x, 0u);
+    stream.set_buffer(lin.has_in_scale ? lin.in_scale : x, 1u);
+    stream.set_buffer(lin.rot_buf, 2u);
+    stream.set_bytes(&hparams, sizeof(hparams), 3u);
+    stream.dispatch(MTLSizeMake(lin.cols / 512u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+    stream.barrier();
+    x_eff = lin.rot_buf;
+    px_eff = nullptr;
+    pu_eff = nullptr;
+  }
+  auto finish_rot_and_out_scale = [&]() {
+    if (lin.has_out_scale) {
+      stream.barrier();
+      const auto& hp = get_univ_hadamard_psos();
+      const UnivOutScaleParamsHost op{m, lin.rows, 0u, 0u};
+      stream.set_pipeline(hp.mul_out_scale);
+      stream.set_buffer(y, 0u);
+      stream.set_buffer(lin.out_scale, 1u);
+      stream.set_bytes(&op, sizeof(op), 2u);
+      stream.dispatch(MTLSizeMake((lin.rows + 255u) / 256u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+    } else if (lin.has_hadamard_512 && !in_rot_group) {
+      stream.barrier();
+    }
+  };
+
   const std::uint32_t gt = lin.ggml_type;
   const auto& tp = m5_ggml_type_psos(gt);
   const bool use_nax_tile = stream.nax_enabled();
   const bool use_fused_mma =
       !use_nax_tile && !univ_ggml_fused_gemm_disabled() &&
-      (m >= 8u) && (m <= 192u) && ((lin.cols % 64u) == 0u) && (tp.gemm_mma != nil);
+      (m >= 8u) && (lin.has_hadamard_512 || m <= 192u) && ((lin.cols % 64u) == 0u) && (tp.gemm_mma != nil);
   if (use_fused_mma) {
     const UnivGgmlLinearParamsHost gp{m, lin.rows, lin.cols, gt, 0u, 0u, 0.0f, 0.0f};
     stream.set_pipeline(tp.gemm_mma);
-    stream.set_buffer(x, 0u);
+    stream.set_buffer(x_eff, 0u);
     stream.set_buffer(lin.w, 1u);
     stream.set_buffer(y, 2u);
     stream.set_bytes(&gp, sizeof(gp), 3u);
     stream.dispatch(
         MTLSizeMake((lin.rows + 63u) / 64u, (m + 31u) / 32u, 1u),
         MTLSizeMake(128u, 1u, 1u));
+    finish_rot_and_out_scale();
     return;
   }
 
@@ -347,15 +458,23 @@ void encode_univ_ggml_linear(
     const UnivGgmlLinearParamsHost gp{m, lin.rows, lin.cols, gt, 0u, 0u, 0.0f, 0.0f};
     if (m == 1u) {
       if (lin.rows >= 256u) {
-        stream.set_pipeline(tp.gemv);
-        stream.set_buffer(x, 0u);
+        const bool fused_scaled = (gt == 144u) && lin.has_out_scale && (tp.gemv_scaled != nil);
+        stream.set_pipeline(fused_scaled ? tp.gemv_scaled : tp.gemv);
+        stream.set_buffer(x_eff, 0u);
         stream.set_buffer(lin.w, 1u);
         stream.set_buffer(y, 2u);
         stream.set_bytes(&gp, sizeof(gp), 3u);
-        stream.dispatch(MTLSizeMake((lin.rows + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+        if (fused_scaled) stream.set_buffer(lin.out_scale, 4u);
+        stream.dispatch(
+            MTLSizeMake((lin.rows + 15u) / 16u, 1u, 1u),
+            MTLSizeMake((gt == 144u) ? 256u : 128u, 1u, 1u));
+        if (fused_scaled) {
+          if (lin.has_hadamard_512 && !in_rot_group) stream.barrier();
+          return;
+        }
       } else {
         stream.set_pipeline(tp.gemv_r1);
-        stream.set_buffer(x, 0u);
+        stream.set_buffer(x_eff, 0u);
         stream.set_buffer(lin.w, 1u);
         stream.set_buffer(y, 2u);
         stream.set_bytes(&gp, sizeof(gp), 3u);
@@ -363,7 +482,7 @@ void encode_univ_ggml_linear(
       }
     } else {
       stream.set_pipeline(tp.gemv_t4);
-      stream.set_buffer(x, 0u);
+      stream.set_buffer(x_eff, 0u);
       stream.set_buffer(lin.w, 1u);
       stream.set_buffer(y, 2u);
       stream.set_bytes(&gp, sizeof(gp), 3u);
@@ -371,7 +490,35 @@ void encode_univ_ggml_linear(
           MTLSizeMake((lin.rows + 3u) / 4u, (m + 3u) / 4u, 1u),
           MTLSizeMake(128u, 1u, 1u));
     }
+    finish_rot_and_out_scale();
     return;
+  }
+
+  // On M1/M2 (without HW BF16 MMA), prescale `x_eff` ONCE into the upper half of reusable
+  // `hadamard_x_buf` when rotated (zero per-layer arena growth across 52x8 prefill calls!).
+  const BufRef* px = px_eff;
+  const BufRef* pu = pu_eff;
+  BufRef local_xm{};
+  BufRef local_xu{};
+  if (!OxilContext::instance().caps().has_metal32_bfloat &&
+      (px == nullptr || pu == nullptr)) {
+    const std::uint32_t m_pad = (m + 7u) & ~7u;
+    const std::uint64_t xm_bytes = static_cast<std::uint64_t>(m_pad) * lin.cols * 2ULL;
+    const std::uint64_t xu_bytes = static_cast<std::uint64_t>(m_pad) * 4ULL;
+    const std::uint64_t xm_off = (rot_bytes + 255ULL) & ~255ULL;
+    const std::uint64_t xu_off = (xm_off + xm_bytes + 255ULL) & ~255ULL;
+    if (lin.has_hadamard_512 && !in_rot_group && lin.rot_buf.mtl_buf != 0u &&
+        xu_off + xu_bytes <= kUnivHadamardXBytes) {
+      local_xm = BufRef{lin.rot_buf.mtl_buf, lin.rot_buf.offset + xm_off, xm_bytes};
+      local_xu = BufRef{lin.rot_buf.mtl_buf, lin.rot_buf.offset + xu_off, xu_bytes};
+    } else {
+      local_xm = arena.alloc_scratch(xm_bytes);
+      local_xu = arena.alloc_scratch(xu_bytes);
+    }
+    encode_prescale_x(stream, x_eff, local_xm, local_xu, m, lin.cols, false);
+    stream.barrier();
+    px = &local_xm;
+    pu = &local_xu;
   }
 
   const std::uint32_t max_rows_w = static_cast<std::uint32_t>(kUnivGgmlTileWBytes / bf16_row_b);
@@ -387,24 +534,13 @@ void encode_univ_ggml_linear(
     stream.barrier();
 
     encode_dense_bf16_auto(
-        stream, arena, x, lin.s, y, m, lin.rows, lin.cols, prescaled_x, prescaled_unscale, 0u);
-    stream.barrier();
+        stream, arena, x_eff, lin.s, y, m, lin.rows, lin.cols, px, pu, 0u);
+    if (!lin.has_hadamard_512 && !lin.has_out_scale) {
+      stream.barrier();
+    } else {
+      finish_rot_and_out_scale();
+    }
     return;
-  }
-
-  const BufRef* px = prescaled_x;
-  const BufRef* pu = prescaled_unscale;
-  BufRef local_xm{};
-  BufRef local_xu{};
-  if (!OxilContext::instance().caps().has_metal32_bfloat &&
-      (px == nullptr || pu == nullptr)) {
-    const std::uint32_t m_pad = (m + 7u) & ~7u;
-    local_xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * lin.cols * 2ULL);
-    local_xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
-    encode_prescale_x(stream, x, local_xm, local_xu, m, lin.cols, false);
-    stream.barrier();
-    px = &local_xm;
-    pu = &local_xu;
   }
 
   // Write each dequantized weight tile directly into `y[:, r0..r0+n_tile]` via `y_stride/y_col_off`
@@ -420,8 +556,79 @@ void encode_univ_ggml_linear(
     stream.barrier();
 
     encode_dense_bf16_auto(
-        stream, arena, x, lin.s, y, m, n_tile, lin.cols, px, pu, 0u, lin.rows, r0);
+        stream, arena, x_eff, lin.s, y, m, n_tile, lin.cols, px, pu, 0u, lin.rows, r0);
     stream.barrier();
+  }
+  if (lin.has_out_scale) {
+    const auto& hp = get_univ_hadamard_psos();
+    const UnivOutScaleParamsHost op{m, lin.rows, 0u, 0u};
+    stream.set_pipeline(hp.mul_out_scale);
+    stream.set_buffer(y, 0u);
+    stream.set_buffer(lin.out_scale, 1u);
+    stream.set_bytes(&op, sizeof(op), 2u);
+    stream.dispatch(MTLSizeMake((lin.rows + 255u) / 256u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+  }
+}
+
+// Batches `count <= 4` sibling rotated GGML projections sharing input `x` (e.g. `q/k/v/attn_gate`
+// or `gate/up`): dispatches all `fwht512` into disjoint slices of `hadamard_x_buf` concurrently,
+// issues ONE barrier, then dispatches all GEMVs concurrently (eliminating 12 barriers/layer).
+void encode_univ_rotated_ggml_group(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    const UnivGpuLinear* const* lins,
+    const BufRef* ys,
+    std::uint32_t count,
+    std::uint32_t m,
+    const BufRef* prescaled_x,
+    const BufRef* prescaled_unscale) {
+  if (count == 0u) return;
+  bool can_group = (m == 1u) && (count <= 4u);
+  std::uint64_t total_slice_bytes = 0ULL;
+  BufRef slices[4]{};
+  for (std::uint32_t i = 0u; i < count && can_group; ++i) {
+    const UnivGpuLinear& l = *lins[i];
+    if (!l.present || !l.is_ggml || !l.has_hadamard_512 || l.rot_buf.mtl_buf == 0u) {
+      can_group = false;
+      break;
+    }
+    const bool fused_ok = !l.has_out_scale || (l.ggml_type == 144u && l.rows >= 256u);
+    if (!fused_ok) {
+      can_group = false;
+      break;
+    }
+    const std::uint64_t need = (std::uint64_t(m) * std::uint64_t(l.cols) * 2ULL + 255ULL) & ~255ULL;
+    if (total_slice_bytes + need > kUnivHadamardXBytes) {
+      can_group = false;
+      break;
+    }
+    slices[i] = BufRef{l.rot_buf.mtl_buf, l.rot_buf.offset + total_slice_bytes, need};
+    total_slice_bytes += need;
+  }
+  if (!can_group) {
+    for (std::uint32_t i = 0u; i < count; ++i) {
+      if (lins[i]->present) {
+        encode_univ_ggml_linear(stream, arena, x, *lins[i], ys[i], m, prescaled_x, prescaled_unscale);
+      }
+    }
+    return;
+  }
+  const auto& hp = get_univ_hadamard_psos();
+  stream.set_pipeline(hp.fwht512);
+  for (std::uint32_t i = 0u; i < count; ++i) {
+    const UnivGpuLinear& l = *lins[i];
+    const UnivHadamardParamsHost hparams{m, l.cols, l.has_in_scale ? 1u : 0u, 0u};
+    stream.set_buffer(x, 0u);
+    stream.set_buffer(l.has_in_scale ? l.in_scale : x, 1u);
+    stream.set_buffer(slices[i], 2u);
+    stream.set_bytes(&hparams, sizeof(hparams), 3u);
+    stream.dispatch(MTLSizeMake(l.cols / 512u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+  }
+  stream.barrier();
+  for (std::uint32_t i = 0u; i < count; ++i) {
+    encode_univ_ggml_linear(
+        stream, arena, x, *lins[i], ys[i], m, prescaled_x, prescaled_unscale, &slices[i]);
   }
 }
 
@@ -432,9 +639,10 @@ void encode_univ_embed(
     const BufRef& out_h,
     std::uint32_t m) {
   if (eng.embed_tokens.is_ggml) {
+    const bool rot_embed = eng.embed_tokens.has_hadamard_512;
     const UnivGgmlEmbedParamsHost ep{
         m, eng.hidden_size, eng.embed_tokens.ggml_type,
-        eng.norm_embed_weightless ? 1u : 0u, eng.rms_norm_eps, eng.embed_scale, 0u, 0u};
+        (!rot_embed && eng.norm_embed_weightless) ? 1u : 0u, eng.rms_norm_eps, eng.embed_scale, 0u, 0u};
     stream.set_pipeline(eng.psos.embed_ggml);
     stream.set_buffer(tok_ref, 0u);
     stream.set_buffer(eng.embed_tokens.w, 1u);
@@ -442,6 +650,26 @@ void encode_univ_embed(
     stream.set_bytes(&ep, sizeof(ep), 3u);
     stream.dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
     stream.barrier();
+    if (rot_embed) {
+      const auto& hp = get_univ_hadamard_psos();
+      const UnivHadamardParamsHost hparams{
+          m, eng.hidden_size, eng.embed_tokens.has_in_scale ? 1u : 0u, 1u};
+      stream.set_pipeline(hp.fwht512);
+      stream.set_buffer(out_h, 0u);
+      stream.set_buffer(eng.embed_tokens.has_in_scale ? eng.embed_tokens.in_scale : out_h, 1u);
+      stream.set_buffer(out_h, 2u);
+      stream.set_bytes(&hparams, sizeof(hparams), 3u);
+      stream.dispatch(MTLSizeMake(eng.hidden_size / 512u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+      stream.barrier();
+      if (eng.norm_embed_weightless) {
+        const UnivWeightlessNormParamsHost np{m, eng.hidden_size, eng.rms_norm_eps, 0u};
+        stream.set_pipeline(hp.weightless_rmsnorm);
+        stream.set_buffer(out_h, 0u);
+        stream.set_bytes(&np, sizeof(np), 1u);
+        stream.dispatch(MTLSizeMake(1u, m, 1u), MTLSizeMake(256u, 1u, 1u));
+        stream.barrier();
+      }
+    }
     return;
   }
   const UnivEmbedParamsCompat ep{
@@ -480,6 +708,18 @@ void encode_univ_df_embed(
       stream.set_bytes(&ep, sizeof(ep), 2u);
     }
     stream.dispatch(MTLSizeMake(1, block_size, 1), MTLSizeMake(256, 1, 1));
+    if (eng.embed_tokens.has_hadamard_512) {
+      stream.barrier();
+      const auto& hp = get_univ_hadamard_psos();
+      const UnivHadamardParamsHost hparams{
+          block_size, eng.dflash.hidden_size, eng.embed_tokens.has_in_scale ? 1u : 0u, 1u};
+      stream.set_pipeline(hp.fwht512);
+      stream.set_buffer(dst, 0u);
+      stream.set_buffer(eng.embed_tokens.has_in_scale ? eng.embed_tokens.in_scale : dst, 1u);
+      stream.set_buffer(dst, 2u);
+      stream.set_bytes(&hparams, sizeof(hparams), 3u);
+      stream.dispatch(MTLSizeMake(eng.dflash.hidden_size / 512u, block_size, 1u), MTLSizeMake(256u, 1u, 1u));
+    }
     return;
   }
   const UnivDfEmbedParamsCompat ep{

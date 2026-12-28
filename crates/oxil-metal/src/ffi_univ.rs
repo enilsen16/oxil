@@ -32,6 +32,9 @@ pub(crate) mod raw_univ {
         scale_dtype: u32,
         is_f16: bool,
         present: bool,
+        in_scale: UnivBufDesc,
+        out_scale: UnivBufDesc,
+        has_hadamard_512: bool,
     }
 
     /// 1D weight vector (RMSNorm scale or conv base kernel) mapped from a shard.

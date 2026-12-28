@@ -123,6 +123,9 @@ pub struct UniversalConfig {
     pub interleaved_rope: bool,
     /// Whether `lm_head` shares `embed_tokens` weights.
     pub tie_word_embeddings: bool,
+    /// Whether the checkpoint uses rotated/ternary weights (`H_512` Hadamard / `TQ1_G`),
+    /// where a BF16-trained companion DFlash2 drafter should not be auto-paired.
+    pub has_rotated_weights: bool,
     /// Default affine quantization bits from `config.json` (`0` = dense BF16/F16).
     pub quant_bits: u32,
     /// Default affine quantization group size (`64` typical).
@@ -455,6 +458,7 @@ impl UniversalConfig {
             use_gelu_tanh,
             interleaved_rope: false,
             tie_word_embeddings,
+            has_rotated_weights: false,
             quant_bits,
             quant_group_size,
             bos_token_id,

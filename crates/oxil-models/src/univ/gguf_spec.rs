@@ -255,6 +255,11 @@ pub fn config_from_gguf(
         UnivFamily::Llama | UnivFamily::Mistral | UnivFamily::MuseGlimmer
     );
     let tie_word_embeddings = catalog.get("output.weight").is_none();
+    let has_rotated_weights = catalog.get("token_embd.hadamard").is_some()
+        || catalog.get("blk.0.attn_q.hadamard").is_some()
+        || catalog
+            .get("blk.0.attn_q.weight")
+            .is_some_and(|loc| loc.info.ggml_type == crate::gguf::GgmlType::Tq1G);
 
     Ok(UniversalConfig {
         model_id,
@@ -281,6 +286,7 @@ pub fn config_from_gguf(
         use_gelu_tanh: matches!(family, UnivFamily::Gemma2 | UnivFamily::Gemma3),
         interleaved_rope,
         tie_word_embeddings,
+        has_rotated_weights,
         quant_bits: 0,
         quant_group_size: 0,
         bos_token_id,

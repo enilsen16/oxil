@@ -111,6 +111,8 @@ std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
       add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * (std::uint64_t(d.cols) * d.bits / 8ULL));
       add_sl(d.s_shard, d.s_off, sb); add_sl(d.b_shard, d.b_off, sb);
     }
+    add_b(d.in_scale, std::uint64_t(d.cols) * 2ULL);
+    add_b(d.out_scale, std::uint64_t(d.rows) * 2ULL);
   };
   const std::uint64_t hb = std::uint64_t(desc.hidden_size) * 2ULL;
   const std::uint64_t db = std::uint64_t(desc.head_dim) * 2ULL;
@@ -214,7 +216,13 @@ UnivGpuLinear map_linear(
   if (d.weight_format == 2u) {
     const std::size_t row_b = oxil_ggml_row_bytes_cpu(d.ggml_type, d.cols);
     const BufRef w_ref = slice_shard(shards, slab, dev, d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(row_b));
-    return finish_univ_ggml_linear(eng, dev, d, w_ref);
+    out = finish_univ_ggml_linear(eng, dev, d, w_ref);
+    if (d.has_hadamard_512 || d.in_scale.present || d.out_scale.present) {
+      const BufRef in_sc = d.in_scale.present ? slice_shard(shards, slab, dev, d.in_scale.shard, d.in_scale.off, std::uint64_t(d.cols) * 4ULL) : BufRef{};
+      const BufRef out_sc = d.out_scale.present ? slice_shard(shards, slab, dev, d.out_scale.shard, d.out_scale.off, std::uint64_t(d.rows) * 4ULL) : BufRef{};
+      univ_attach_rotation_scales(eng, dev, d, in_sc, out_sc, out);
+    }
+    return out;
   }
   out.rows = d.rows; out.cols = d.cols; out.bits = d.bits; out.gs = d.gs; out.is_f16 = d.is_f16;
   if (d.bits == 0u) {
@@ -277,7 +285,7 @@ UnivEngineImpl::~UnivEngineImpl() {
     dflash.tap_buf = nil; dflash.ahead_hidden_buf = nil; dflash.ahead_state_buf = nil;
     dflash.accept_res_buf = nil; attn_partial_out = nil; attn_partial_m = nil; attn_partial_l = nil;
     batch_lanes_buf = nil; tok_ids_buf = nil; logits_bf16_buf = nil; logits_f32_buf = nil;
-    sample_pen_buf = nil; sample_mask_buf = nil; ggml_tile_w_buf = nil; owned_bufs.clear();
+    sample_pen_buf = nil; sample_mask_buf = nil; ggml_tile_w_buf = nil; hadamard_x_buf = nil; owned_bufs.clear();
     for (auto& sh : shards) {
       sh.windows.clear(); sh.straddle_bufs.clear();
       if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) { ::munmap(sh.mmap_ptr, sh.mmap_len); sh.mmap_ptr = nullptr; }

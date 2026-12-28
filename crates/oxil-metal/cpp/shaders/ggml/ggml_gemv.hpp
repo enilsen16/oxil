@@ -370,6 +370,9 @@ kernel void oxil_ggml_lm_head_argmax_t4(
   }
 }
 )";
+  if (fixed_type == 144) {
+    src += build_ggml_gemv_tq1g_kernel_source();
+  }
   return src;
 }
 

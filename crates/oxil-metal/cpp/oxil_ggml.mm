@@ -52,7 +52,7 @@ namespace {
 
 constexpr std::size_t kGgmlTileWBytes = 24ULL << 20;  // 24 MiB reusable BF16 weight tile
 constexpr std::size_t kGgmlTileYBytes = 16ULL << 20;  // 16 MiB reusable tile output (T<=512 x 4096 x 4B)
-constexpr std::uint32_t kMaxGgmlTypeId = 40u;
+constexpr std::uint32_t kMaxGgmlTypeId = 160u;
 
 inline BufRef mk_buf_g(id<MTLBuffer> b, std::size_t off = 0u) {
   return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
@@ -130,6 +130,7 @@ std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols)
   switch (ggml_type) {
     case 0u:  return std::size_t(cols) * 4u;        // F32
     case 1u:  return std::size_t(cols) * 2u;        // F16
+    case 3u:  return div_ok(32u, 20u);              // Q4_1
     case 30u: return std::size_t(cols) * 2u;        // BF16
     case 8u:  return div_ok(32u, 34u);              // Q8_0
     case 12u: return div_ok(256u, 144u);            // Q4_K
@@ -145,6 +146,7 @@ std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols)
     case 23u: return div_ok(256u, 136u);            // IQ4_XS
     case 29u: return div_ok(256u, 56u);             // IQ1_M
     case 39u: return div_ok(32u, 17u);              // MXFP4
+    case 144u: return div_ok(256u, 58u);            // TQ1_G (Loyal Puli)
     default:  return 0u;
   }
 }
@@ -163,7 +165,7 @@ const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
   }
   auto& ctx = OxilContext::instance();
   const int gt = static_cast<int>(ggml_type);
-  const std::string sfx = "_v3_t" + std::to_string(ggml_type);
+  const std::string sfx = "_v5_t" + std::to_string(ggml_type);
   const std::string gemv_src = build_ggml_gemv_source(gt);
   const std::string gemm_src = build_ggml_gemm_source(gt);
   const std::string tile_src = build_ggml_tile_source(gt);
@@ -174,7 +176,12 @@ const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type) {
     return ctx.get_pipeline(base + sfx, src.c_str(), fn, 31u);
   };
   auto& e = cache.entries[ggml_type];
-  e.gemv = get("ggml_gemv", gemv_src, "oxil_ggml_gemv");
+  e.gemv = (ggml_type == 144u)
+      ? get("ggml_gemv_tq1g", gemv_src, "oxil_ggml_gemv_tq1g")
+      : get("ggml_gemv", gemv_src, "oxil_ggml_gemv");
+  e.gemv_scaled = (ggml_type == 144u)
+      ? get("ggml_gemv_tq1g_scaled", gemv_src, "oxil_ggml_gemv_tq1g_scaled")
+      : nil;
   e.gemv_r1 = get("ggml_gemv_r1", gemv_src, "oxil_ggml_gemv_r1");
   e.gemv_t4 = get("ggml_gemv_t4", gemv_src, "oxil_ggml_gemv_t4");
   e.lm_head_argmax_t1 = get("ggml_lm_head_argmax_t1", gemv_src, "oxil_ggml_lm_head_argmax_t1");
@@ -347,7 +354,9 @@ void m5_encode_ggml_linear(
         s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
         s.set_buffer(mk_buf_g(y_buf, y_off), 2u);
         s.set_bytes(&gp, sizeof(gp), 3u);
-        s.dispatch(MTLSizeMake((lin.out_dim + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+        s.dispatch(
+            MTLSizeMake((lin.out_dim + 15u) / 16u, 1u, 1u),
+            MTLSizeMake((ggml_type == 144u) ? 256u : 128u, 1u, 1u));
       } else {
         s.set_pipeline(tp.gemv_r1);
         s.set_buffer(mk_buf_g(x_buf, x_off), 0u);

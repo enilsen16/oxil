@@ -381,15 +381,21 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     if !cli.no_load && UniversalConfig::is_universal_dir(&model_root) {
         let ucfg = UniversalConfig::from_dir(&model_root)?;
+        let skip_auto_dflash_rotated = cli.dflash_dir.is_none() && ucfg.has_rotated_weights;
         let df_resolved = resolve_dflash_dir(
             cli.dflash_dir.as_deref(),
-            cli.no_dflash,
+            cli.no_dflash || skip_auto_dflash_rotated,
             &model_root,
             Some(ucfg.hidden_size),
             Some(ucfg.vocab_size),
             Some(16),
             home.as_deref(),
         );
+        if skip_auto_dflash_rotated && !cli.no_dflash {
+            info!(
+                "skipping auto-discovered DFlash2 for rotated/ternary GGUF checkpoint (pass --dflash-dir to force)"
+            );
+        }
         // Guard auto-discovered companion DFlash2 against pushing tight Macs (e.g. 24 GB)
         // over 80% physical RAM; explicit `--dflash-dir` is always honored.
         let df_resolved = match df_resolved {

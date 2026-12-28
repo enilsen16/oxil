@@ -468,8 +468,11 @@ fn q8_roofline_bench() {
         ("Q8 N=12352  K=2048 M=64   ", 64, 12352, 2048, 0),
     ];
     for &(label, m, n, k, var) in shapes {
-        let r = bench_qgemm(m, n, k, 8, 64, 7, false, var)
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
-        eprintln!("  {label:<26} | {:7.1} us | {:6.1} GB/s", r.median_us, r.achieved_gb_s);
+        let r =
+            bench_qgemm(m, n, k, 8, 64, 7, false, var).unwrap_or_else(|e| panic!("{label}: {e}"));
+        eprintln!(
+            "  {label:<26} | {:7.1} us | {:6.1} GB/s",
+            r.median_us, r.achieved_gb_s
+        );
     }
 }

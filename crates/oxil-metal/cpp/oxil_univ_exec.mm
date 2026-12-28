@@ -262,7 +262,13 @@ void UnivEngineImpl::run_target_forward(
       const auto& ly = layers[li];
       const auto& kv = sl.kv_caches[li];
 
-      if (!use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
+      if (m == 1u && ly.q_proj.is_ggml && ly.q_proj.has_hadamard_512) {
+        const UnivGpuLinear* qkv_l[4] = {&ly.q_proj, &ly.k_proj, &ly.v_proj, &ly.attn_gate_proj};
+        const BufRef qkv_y[4] = {q_buf, k_buf, v_buf, attn_gate};
+        encode_univ_rotated_ggml_group(
+            *stream, *arena, x_norm, qkv_l, qkv_y, ly.attn_gate_proj.present ? 4u : 3u,
+            m, px_ptr, pu_ptr);
+      } else if (!use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
         encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, m, px_ptr, pu_ptr);
       } else {
         if (use_a8_nax) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, m, hidden_size, false); stream->barrier(); }
@@ -453,9 +459,15 @@ void UnivEngineImpl::run_target_forward(
         if (step_emit_pre == 2u) { encode_table16_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
         else if (step_emit_pre == 1u) { encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
       } else {
-        if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
-        run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
-        run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+        if (step_m == 1u && ly.gate_proj.is_ggml && ly.gate_proj.has_hadamard_512) {
+          const UnivGpuLinear* gu_l[2] = {&ly.gate_proj, &ly.up_proj};
+          const BufRef gu_y[2] = {mlp_gate, mlp_up};
+          encode_univ_rotated_ggml_group(*stream, *arena, x_norm, gu_l, gu_y, 2u, step_m, step_px, step_pu);
+        } else {
+          if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
+          run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
+          run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+        }
         stream->barrier();
         encode_gated_elem(*stream, psos.gated_elem, mlp_gate, mlp_up, mlp_gate, x_mma, x_unscale,
                           step_m, intermediate_size, use_gelu_tanh ? 2u : 1u, step_emit_pre, step_dispatch_m);

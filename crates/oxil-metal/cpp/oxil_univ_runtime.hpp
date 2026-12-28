@@ -157,8 +157,10 @@ struct UnivShardMap {
 
 struct UnivGpuLinear {
   BufRef w, s, b;
+  BufRef in_scale, out_scale, rot_buf;
   std::uint32_t rows = 0, cols = 0, bits = 0, gs = 64, ggml_type = 0;
   bool is_f16 = false, is_ggml = false, present = false;
+  bool has_in_scale = false, has_out_scale = false, has_hadamard_512 = false;
 };
 
 struct UnivGpuNorm {
@@ -326,7 +328,7 @@ struct UnivEngineImpl {
   id<MTLBuffer> tok_ids_buf = nil, logits_bf16_buf = nil, logits_f32_buf = nil;
   std::uint32_t tok_ids_cap = 0, logits_cap_rows = 0;
   id<MTLBuffer> sample_pen_buf = nil, sample_mask_buf = nil;
-  id<MTLBuffer> ggml_tile_w_buf = nil;
+  id<MTLBuffer> ggml_tile_w_buf = nil, hadamard_x_buf = nil;
 
   UnivSessionSlot& active_slot();
   UnivSessionSlot& require_slot(std::uint32_t slot_id);
@@ -427,12 +429,20 @@ bool try_map_univ_fp8_linear(
     UnivGpuLinear& out);
 UnivGpuLinear finish_univ_ggml_linear(
     UnivEngineImpl& eng, id<MTLDevice> dev, const UnivLinearDesc& d, const BufRef& w_ref);
+void univ_attach_rotation_scales(
+    UnivEngineImpl& eng, id<MTLDevice> dev, const UnivLinearDesc& d,
+    const BufRef& in_sc, const BufRef& out_sc, UnivGpuLinear& out);
 UnivGpuNorm map_univ_f32_norm_to_bf16(
     std::vector<UnivShardMap>& shards, id<MTLDevice> dev, const UnivBufDesc& d, std::uint32_t elems);
 void univ_compile_ggml_embed_psos(UnivEngineImpl& eng);
 void encode_univ_ggml_linear(
     OxilCommandStream& stream, OxilArena& arena, const BufRef& x, const UnivGpuLinear& lin,
-    const BufRef& y, std::uint32_t m, const BufRef* prescaled_x, const BufRef* prescaled_unscale);
+    const BufRef& y, std::uint32_t m, const BufRef* prescaled_x, const BufRef* prescaled_unscale,
+    const BufRef* pre_rot_x = nullptr);
+void encode_univ_rotated_ggml_group(
+    OxilCommandStream& stream, OxilArena& arena, const BufRef& x,
+    const UnivGpuLinear* const* lins, const BufRef* ys, std::uint32_t count,
+    std::uint32_t m, const BufRef* prescaled_x, const BufRef* prescaled_unscale);
 void encode_univ_embed(
     OxilCommandStream& stream, const UnivEngineImpl& eng, const BufRef& tok_ref,
     const BufRef& out_h, std::uint32_t m);

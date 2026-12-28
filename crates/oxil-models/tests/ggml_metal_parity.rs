@@ -20,10 +20,11 @@ use std::error::Error;
 use oxil_metal::mistral5::{ggml_eval_dequant, ggml_eval_linear, ggml_eval_moe};
 use oxil_models::gguf::{GgmlType, dequantize_row};
 
-const ALL_17_TYPES: [GgmlType; 17] = [
+const ALL_19_TYPES: [GgmlType; 19] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Bf16,
+    GgmlType::Q4_1,
     GgmlType::Q8_0,
     GgmlType::Q4K,
     GgmlType::Q5K,
@@ -38,6 +39,7 @@ const ALL_17_TYPES: [GgmlType; 17] = [
     GgmlType::Iq1S,
     GgmlType::Iq1M,
     GgmlType::Mxfp4,
+    GgmlType::Tq1G,
 ];
 
 fn f32_to_bf16(f: f32) -> u16 {
@@ -134,6 +136,16 @@ fn make_ggml_matrix(
                         GgmlType::Mxfp4 => {
                             blk[0] = 123; // 2^-5 half-scale
                         }
+                        GgmlType::Q4_1 => {
+                            blk[0] = 0x00;
+                            blk[1] = 0x24; // 2^-6
+                            blk[2] = 0x00;
+                            blk[3] = 0xAC; // -2^-4
+                        }
+                        GgmlType::Tq1G => {
+                            blk[56] = 104; // exact 0.5
+                            blk[57] = 128; // exact 1.0
+                        }
                         _ => {
                             blk[0] = sc_lo;
                             blk[1] = sc_hi;
@@ -167,7 +179,7 @@ fn clamped_relu2(x: f32, clamp_scale: f32) -> f32 {
 fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Error>> {
     let rows = 12usize;
     let cols = 512usize;
-    for ty in ALL_17_TYPES {
+    for ty in ALL_19_TYPES {
         let raw = make_ggml_matrix(ty, rows, cols, 3)?;
         let mut gpu_bf16 = vec![0u16; rows * cols];
         ggml_eval_dequant(ty.as_u32(), rows as u32, cols as u32, &raw, &mut gpu_bf16)?;
@@ -197,9 +209,11 @@ fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Err
 
 #[test]
 fn all_16_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<dyn Error>> {
-    let n = 128usize;
+    // Use N=288 (>= 256) so T=1 exercises `tp.gemv` (including specialized `oxil_ggml_gemv_tq1g`)
+    // AND odd N non-multiple-of-64 tails on `gemm_mma`!
+    let n = 288usize;
     let k = 512usize;
-    for ty in ALL_17_TYPES {
+    for ty in ALL_19_TYPES {
         let raw = make_ggml_matrix(ty, n, k, 7)?;
         let rb = ty.row_bytes(k)?;
         let mut w_cpu = vec![0.0f32; n * k];
@@ -294,6 +308,8 @@ fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>
         (GgmlType::Q5K, 21usize, 96usize, 512usize, false),
         (GgmlType::Q8_0, 35usize, 72usize, 256usize, false),
         (GgmlType::Mxfp4, 16usize, 65usize, 256usize, true),
+        (GgmlType::Q4_1, 17usize, 96usize, 256usize, false),
+        (GgmlType::Tq1G, 19usize, 96usize, 512usize, false),
     ];
     let clamp_scale = 16.0f32;
     for (ty, t, n, k, apply_relu2) in cases {

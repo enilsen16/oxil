@@ -85,6 +85,7 @@ void oxil_metal_ggml_eval_moe(
 
 struct M5GgmlTypePsos {
   id<MTLComputePipelineState> gemv = nil;
+  id<MTLComputePipelineState> gemv_scaled = nil;
   id<MTLComputePipelineState> gemv_r1 = nil;
   id<MTLComputePipelineState> gemv_t4 = nil;
   id<MTLComputePipelineState> lm_head_argmax_t1 = nil;
