@@ -471,7 +471,7 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
               sc, L.norm1, sc, L.norm2, sc, L.upd1, sc, L.upd2, L, B);
         } else {
           m5_hyprex_run_moe_block(
-              *eng, s, psos, b, si, slot_ids.data(), B, L, B, false);
+              *eng, s, psos, b, si, slot_ids.data(), B, L, B, false, false);
         }
 
         m5_encode_wide_write_read_next(

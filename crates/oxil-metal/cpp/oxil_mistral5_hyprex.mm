@@ -5,6 +5,7 @@
 #include "oxil-metal/src/ffi_m5.rs.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,14 +27,14 @@ std::uint64_t parse_env_budget_bytes() noexcept {
   if (const char* mb = std::getenv("OXIL_HYPREX_BUDGET_MB"); mb && mb[0] != '\0') {
     char* end = nullptr;
     const double v = std::strtod(mb, &end);
-    if (end != mb && v > 0.0) {
+    if (end != mb && std::isfinite(v) && v > 0.0 && v < 1e7) {
       return static_cast<std::uint64_t>(v * double(1ULL << 20));
     }
   }
   if (const char* gb = std::getenv("OXIL_HYPREX_BUDGET_GB"); gb && gb[0] != '\0') {
     char* end = nullptr;
     const double v = std::strtod(gb, &end);
-    if (end != gb && v > 0.0) {
+    if (end != gb && std::isfinite(v) && v > 0.0 && v < 1e4) {
       return static_cast<std::uint64_t>(v * double(1ULL << 30));
     }
   }
@@ -44,14 +45,14 @@ std::uint64_t parse_env_slab_override_bytes() noexcept {
   if (const char* kb = std::getenv("OXIL_HYPREX_SLAB_KB"); kb && kb[0] != '\0') {
     char* end = nullptr;
     const double v = std::strtod(kb, &end);
-    if (end != kb && v > 0.0) {
+    if (end != kb && std::isfinite(v) && v > 0.0 && v < 1e8) {
       return static_cast<std::uint64_t>(v * 1024.0);
     }
   }
   if (const char* mb = std::getenv("OXIL_HYPREX_SLAB_MB"); mb && mb[0] != '\0') {
     char* end = nullptr;
     const double v = std::strtod(mb, &end);
-    if (end != mb && v > 0.0) {
+    if (end != mb && std::isfinite(v) && v > 0.0 && v < 1e6) {
       return static_cast<std::uint64_t>(v * double(1ULL << 20));
     }
   }
@@ -187,7 +188,7 @@ M5HyprexPlan m5_hyprex_plan_init(
   std::uint32_t explicit_slots = 0u;
   const bool has_explicit_pinned = parse_env_u32("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);
   const bool has_explicit_slots = parse_env_u32("OXIL_HYPREX_ARENA_SLOTS", explicit_slots);
-  const std::uint64_t est_total = est_dense + est_experts;
+  const std::uint64_t est_total = est_dense + est_experts + (256ULL << 20);
 
   // Deterministic override for tests / tuning (`OXIL_HYPREX_PINNED_LAYERS` + `OXIL_HYPREX_ARENA_SLOTS`).
   if (has_explicit_pinned || has_explicit_slots) {
@@ -218,12 +219,13 @@ M5HyprexPlan m5_hyprex_plan_init(
   if (total_budget == 0ULL) {
     const std::uint64_t avail = OxilContext::avail_ram_bytes();
     const std::uint64_t os_reserve = (avail >= (48ULL << 30)) ? (6ULL << 30) : (4ULL << 30);
+    // Reserve MTP + KV + 512 MiB PrefillBypass headroom so tiered runs stay swap-free.
     const std::uint64_t mtp_kv_reserve =
-        (init.mtp.enabled ? (2560ULL << 20) : (1024ULL << 20)) + (2560ULL << 20);
+        (init.mtp.enabled ? (2560ULL << 20) : (1024ULL << 20)) + (2560ULL << 20) + (512ULL << 20);
     const std::uint64_t ws_cap = static_cast<std::uint64_t>(double(ws_hw) * 0.84);
     const std::uint64_t avail_cap = (avail > os_reserve + mtp_kv_reserve)
         ? (avail - os_reserve - mtp_kv_reserve)
-        : static_cast<std::uint64_t>(double(ws_hw) * 0.72);
+        : (avail / 2ULL);
     total_budget = (avail > 0ULL) ? std::min(ws_cap, avail_cap) : ws_cap;
   }
 
@@ -383,6 +385,14 @@ void m5_hyprex_finalize_arena(
 
   const auto st = eng.hyprex->stats();
   eng.owned_weight_bytes += st.arena_bytes;
+  if (st.arena_slots == 0u) {
+    std::fprintf(
+        stderr,
+        "[oxil-hyprex] WARNING: arena_slots=0 (fixed+pinned=%.2f GiB >= budget=%.2f GiB); "
+        "all tiered expert loads will stream through PrefillBypass!\n",
+        double(fixed_plus_pinned) / double(1ULL << 30),
+        double(plan.total_budget_bytes) / double(1ULL << 30));
+  }
   std::fprintf(
       stderr,
       "[oxil-hyprex] active: pinned=%u/%u MoE layers (fixed+pinned=%.2f GiB), "
@@ -407,6 +417,7 @@ void m5_hyprex_run_moe_block(
     std::size_t n_slots,
     const M5ScratchLayout& L,
     std::uint32_t T,
+    bool is_prefill,
     bool any_probe) {
   id<MTLBuffer> sc = eng.scratch_buf;
   m5_encode_moe_router_and_shared(
@@ -432,9 +443,8 @@ void m5_hyprex_run_moe_block(
 
   std::uint64_t gpu_addrs[512];
   const std::uint32_t tli = static_cast<std::uint32_t>(b.hyprex_layer_idx);
-  const bool is_prefill = (T >= 16u);
-  const bool bypass_grew = eng.hyprex->resolve_layer(tli, uniq, u_cnt, is_prefill, gpu_addrs);
-  if (bypass_grew) {
+  const bool bypass_changed = eng.hyprex->resolve_layer(tli, uniq, u_cnt, is_prefill, gpu_addrs);
+  if (bypass_changed) {
 #if OXIL_HAS_METAL32_SDK
     eng.engine_res_dirty = true;
 #endif
@@ -499,12 +509,11 @@ void m5_hyprex_run_moe_block(
 }
 
 M5HyprexStats oxil_metal_m5_hyprex_stats(std::uint64_t handle) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  if (!eng->hyprex) {
+  HyprexStatsSnapshot st{};
+  std::uint64_t resident_b = 0u;
+  if (!m5_read_hyprex_stats_lockfree(handle, st, resident_b)) {
     return M5HyprexStats{};
   }
-  const auto st = eng->hyprex->stats();
   return M5HyprexStats{
       .active = st.active,
       .pinned_layers = st.pinned_layers,
@@ -513,6 +522,7 @@ M5HyprexStats oxil_metal_m5_hyprex_stats(std::uint64_t handle) {
       .total_tiered_experts = st.total_tiered_experts,
       .arena_bytes = st.arena_bytes,
       .bypass_bytes = st.bypass_bytes,
+      .resident_weight_bytes = resident_b,
       .hits = st.hits,
       .misses = st.misses,
       .prefill_bypass_loads = st.prefill_bypass_loads,
@@ -650,6 +660,38 @@ void oxil_metal_hyprex_selftest() {
     // Trigger heavy decode eviction churn across layer 1 (8 experts > 2 remaining free slots).
     (void)arena.resolve_layer(1u, hot, 8u, /*is_prefill=*/false, addrs);
     for (int i = 0; i < 8; ++i) verify_gpu_addr_bytes(1u, hot[i], addrs[i]);
+
+    // Transactional rollback test: truncate the backing file so pread fails mid-eviction, verify
+    // `resolve_layer` throws WITHOUT marking failed misses as resident, then restore the file and
+    // verify both the failed misses and previously-evicted victims reload bit-exact bytes.
+    const std::uint32_t cold8[8] = {8, 9, 10, 11, 12, 13, 14, 15};
+    if (::truncate(tmp.c_str(), 0) != 0) {
+      throw std::runtime_error("oxil-hyprex selftest: truncate failed");
+    }
+    bool threw = false;
+    try {
+      (void)arena.resolve_layer(1u, cold8, 8u, /*is_prefill=*/false, addrs);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    if (!threw) {
+      throw std::runtime_error("oxil-hyprex selftest: expected throw on truncated shard read");
+    }
+    {
+      int fd = ::open(tmp.c_str(), O_WRONLY | O_TRUNC, 0600);
+      if (fd < 0) throw std::runtime_error("oxil-hyprex selftest: reopen temp file failed");
+      std::size_t written = 0u;
+      while (written < raw.size()) {
+        ssize_t n = ::write(fd, raw.data() + written, raw.size() - written);
+        if (n <= 0) { ::close(fd); throw std::runtime_error("rewrite failed"); }
+        written += static_cast<std::size_t>(n);
+      }
+      ::close(fd);
+    }
+    (void)arena.resolve_layer(1u, cold8, 8u, /*is_prefill=*/false, addrs);
+    for (int i = 0; i < 8; ++i) verify_gpu_addr_bytes(1u, cold8[i], addrs[i]);
+    (void)arena.resolve_layer(0u, hot, 8u, /*is_prefill=*/false, addrs);
+    for (int i = 0; i < 8; ++i) verify_gpu_addr_bytes(0u, hot[i], addrs[i]);
   }
 }
 

@@ -27,6 +27,7 @@ constexpr std::size_t kIoPage = 16384u;
 constexpr std::size_t kMaxIoWorkers = 8u;         // Step 0A sweet spot: 6.46 GB/s, +0 MB page cache
 constexpr std::uint64_t kDefaultMaxSlab = 1ULL << 30;  // 1 GiB slabs (well below maxBufferLength)
 constexpr std::uint64_t kDefaultBypassSlab = 256ULL << 20;
+constexpr std::uint64_t kBypassShrinkThreshold = 256ULL << 20;
 constexpr float kDlfuDecay16 = 0.92292976f;       // 0.995^16 applied every 16 decode steps
 
 inline std::size_t align64(std::size_t n) noexcept {
@@ -296,7 +297,7 @@ bool HyprexArena::ensure_bypass_capacity(std::uint32_t needed_slots) {
         cnt,
     });
     bypass_total_slots_ += cnt;
-    bypass_bytes_ += bytes;
+    bypass_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   }
   return true;
 }
@@ -382,10 +383,11 @@ void HyprexArena::execute_io_batch(const std::vector<IoTask>& tasks) {
     dispatch_apply_f(n_workers, q, &wctx, worker_fn);
   }
 
-  const double elapsed_ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-  ssd_read_bytes_ += total_b;
-  ssd_read_ms_ += elapsed_ms;
+  const auto elapsed_us = static_cast<std::uint64_t>(
+      std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0).count()));
+  ssd_read_bytes_.fetch_add(total_b, std::memory_order_relaxed);
+  ssd_read_us_.fetch_add(elapsed_us, std::memory_order_relaxed);
 
   if (wctx.failures.load(std::memory_order_relaxed) > 0u) {
     throw std::runtime_error("oxil-hyprex: F_NOCACHE pread failed during expert load");
@@ -403,6 +405,19 @@ bool HyprexArena::resolve_layer(
   }
   if (n_uniq == 0u) return false;
 
+  // Reclaim large cold-prefill `PrefillBypass` slabs (> 256 MiB) as soon as decode resumes.
+  // Safe because the caller waited on the previous command buffer before entering `resolve_layer`,
+  // and `scratch_res_set` holds ARC refs until the immediately following residency sync drops them.
+  bool bypass_changed = false;
+  if (!is_prefill &&
+      bypass_bytes_.load(std::memory_order_relaxed) > kBypassShrinkThreshold &&
+      !OxilContext::instance().m4_poisoned()) {
+    bypass_slabs_.clear();
+    bypass_total_slots_ = 0u;
+    bypass_bytes_.store(0u, std::memory_order_relaxed);
+    bypass_changed = true;
+  }
+
   ++step_id_;
   if (!is_prefill) {
     ++decode_ticks_;
@@ -414,6 +429,7 @@ bool HyprexArena::resolve_layer(
   const std::size_t layer_base = std::size_t(tiered_layer_idx) * std::size_t(experts_per_layer_);
   std::vector<std::uint32_t> miss_pos;
   miss_pos.reserve(n_uniq);
+  std::uint64_t step_hits = 0u;
 
   // Pass 1: Pin every currently resident HIT for this layer so miss admissions never evict them.
   for (std::size_t i = 0u; i < n_uniq; ++i) {
@@ -432,54 +448,56 @@ bool HyprexArena::resolve_layer(
       const std::uint32_t si = static_cast<std::uint32_t>(slot) / slots_per_slab_;
       const std::uint32_t li = static_cast<std::uint32_t>(slot) % slots_per_slab_;
       out_gpu_addrs[i] = slabs_[si].gpu_addr + std::uint64_t(li) * slot_stride_;
-      ++hits_;
+      ++step_hits;
     } else {
       miss_pos.push_back(static_cast<std::uint32_t>(i));
-      ++misses_;
     }
   }
 
-  if (miss_pos.empty()) return false;
+  if (step_hits > 0u) hits_.fetch_add(step_hits, std::memory_order_relaxed);
+  if (miss_pos.empty()) return bypass_changed;
+  misses_.fetch_add(miss_pos.size(), std::memory_order_relaxed);
 
-  // Pass 2: Assign arena slots (or PrefillBypass slots) for every miss.
-  // Prefill protection: once decode has warmed the arena (`decode_ticks_ > 0`), prefill misses go
-  // strictly to `PrefillBypass` so cold prefills NEVER evict hot decode experts!
-  // On cold boot (`decode_ticks_ == 0`), prefill fills unused free slots without any evictions.
+  // Pass 2 (Transactional Plan): Choose arena or `PrefillBypass` slots WITHOUT mutating the
+  // cache directory yet. If bypass allocation or F_NOCACHE I/O fails, no unpopulated expert is
+  // ever marked resident!
   const bool allow_evict = !is_prefill;
   const bool allow_free_fill = (!is_prefill || decode_ticks_ == 0u);
 
-  std::vector<std::uint32_t> bypass_miss_indices;
-  std::vector<std::pair<std::uint32_t, std::int32_t>> arena_loads;  // (pos_in_uniq, arena_slot)
+  struct PlannedLoad {
+    std::uint32_t pos;
+    std::uint32_t slot;
+    std::uint32_t new_gidx;
+    std::int32_t old_gidx;
+  };
+  std::vector<PlannedLoad> arena_loads;
   arena_loads.reserve(miss_pos.size());
+  std::vector<std::uint32_t> bypass_miss_indices;
 
-  // First satisfy as many misses as possible from never-used free slots.
+  std::uint32_t next_free = free_cursor_;
   std::size_t m_idx = 0u;
   if (allow_free_fill) {
-    while (m_idx < miss_pos.size() && free_cursor_ < num_slots_) {
+    while (m_idx < miss_pos.size() && next_free < num_slots_) {
       const std::uint32_t pos = miss_pos[m_idx++];
       const std::uint32_t eid = uniq_eids[pos];
-      const std::size_t gidx = layer_base + eid;
-      const std::uint32_t slot = free_cursor_++;
-      expert_to_slot_[gidx] = static_cast<std::int32_t>(slot);
-      slot_to_expert_[slot] = static_cast<std::int32_t>(gidx);
-      pinned_step_[slot] = step_id_;
-      arena_loads.push_back({pos, static_cast<std::int32_t>(slot)});
+      const std::uint32_t slot = next_free++;
+      arena_loads.push_back(PlannedLoad{
+          pos, slot, static_cast<std::uint32_t>(layer_base + eid), -1});
     }
   }
 
-  // Remaining misses: evict lowest-(score, last_tick) unpinned slots on decode; otherwise bypass.
+  // Remaining misses: evict lowest-(score, last_tick) unpinned previously-used slots on decode.
   const std::size_t rem_misses = miss_pos.size() - m_idx;
   if (rem_misses > 0u) {
-    if (allow_evict && num_slots_ > 0u) {
-      // Collect up to `rem_misses` lowest-priority unpinned victims in one L1-hot scan.
+    if (allow_evict && free_cursor_ > 0u) {
       struct Victim {
         float score;
         std::uint64_t tick;
         std::uint32_t slot;
       };
       std::vector<Victim> cands;
-      cands.reserve(num_slots_);
-      for (std::uint32_t s = 0u; s < num_slots_; ++s) {
+      cands.reserve(free_cursor_);
+      for (std::uint32_t s = 0u; s < free_cursor_; ++s) {
         if (pinned_step_[s] == step_id_) continue;
         const std::int32_t old_g = slot_to_expert_[s];
         const float sc = (old_g >= 0) ? scores_[static_cast<std::size_t>(old_g)] : -1.0f;
@@ -492,20 +510,15 @@ bool HyprexArena::resolve_layer(
           return (a.score != b.score) ? (a.score < b.score) : (a.tick < b.tick);
         };
         if (take < cands.size()) {
-          std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take), cands.end(), cmp);
+          std::nth_element(
+              cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take), cands.end(), cmp);
         }
         for (std::size_t k = 0u; k < take; ++k) {
           const std::uint32_t slot = cands[k].slot;
-          const std::int32_t old_g = slot_to_expert_[slot];
-          if (old_g >= 0) {
-            expert_to_slot_[static_cast<std::size_t>(old_g)] = -1;
-          }
           const std::uint32_t pos = miss_pos[m_idx++];
-          const std::size_t gidx = layer_base + uniq_eids[pos];
-          expert_to_slot_[gidx] = static_cast<std::int32_t>(slot);
-          slot_to_expert_[slot] = static_cast<std::int32_t>(gidx);
-          pinned_step_[slot] = step_id_;
-          arena_loads.push_back({pos, static_cast<std::int32_t>(slot)});
+          const std::uint32_t eid = uniq_eids[pos];
+          arena_loads.push_back(PlannedLoad{
+              pos, slot, static_cast<std::uint32_t>(layer_base + eid), slot_to_expert_[slot]});
         }
       }
     }
@@ -514,10 +527,11 @@ bool HyprexArena::resolve_layer(
     }
   }
 
-  bool bypass_grew = false;
   if (!bypass_miss_indices.empty()) {
-    bypass_grew = ensure_bypass_capacity(static_cast<std::uint32_t>(bypass_miss_indices.size()));
-    prefill_bypass_loads_ += bypass_miss_indices.size();
+    if (ensure_bypass_capacity(static_cast<std::uint32_t>(bypass_miss_indices.size()))) {
+      bypass_changed = true;
+    }
+    prefill_bypass_loads_.fetch_add(bypass_miss_indices.size(), std::memory_order_relaxed);
   }
 
   // Pass 3: Flatten all sub-tensor I/O tasks and execute in parallel with F_NOCACHE QD=8.
@@ -540,11 +554,11 @@ bool HyprexArena::resolve_layer(
     }
   };
 
-  for (const auto& [pos, slot] : arena_loads) {
-    const std::uint32_t si = static_cast<std::uint32_t>(slot) / slots_per_slab_;
-    const std::uint32_t li = static_cast<std::uint32_t>(slot) % slots_per_slab_;
+  for (const auto& pl : arena_loads) {
+    const std::uint32_t si = pl.slot / slots_per_slab_;
+    const std::uint32_t li = pl.slot % slots_per_slab_;
     const std::size_t byte_off = std::size_t(li) * slot_stride_;
-    enqueue_expert(pos, slabs_[si].host_ptr + byte_off, slabs_[si].gpu_addr + byte_off);
+    enqueue_expert(pl.pos, slabs_[si].host_ptr + byte_off, slabs_[si].gpu_addr + byte_off);
   }
 
   // Locate each bypass slot across chunked `bypass_slabs_` (slabs may have varying slot counts).
@@ -563,8 +577,31 @@ bool HyprexArena::resolve_layer(
     ++b_local;
   }
 
-  execute_io_batch(tasks);
-  return bypass_grew;
+  try {
+    execute_io_batch(tasks);
+  } catch (...) {
+    // Rollback: any evicted victim slot whose bytes may have been overwritten is invalidated;
+    // newly planned experts are never marked resident.
+    for (const auto& pl : arena_loads) {
+      if (pl.old_gidx >= 0) {
+        expert_to_slot_[static_cast<std::size_t>(pl.old_gidx)] = -1;
+        slot_to_expert_[pl.slot] = -1;
+      }
+    }
+    throw;
+  }
+
+  // Commit directory mutations ONLY after every sub-tensor pread succeeded.
+  free_cursor_ = next_free;
+  for (const auto& pl : arena_loads) {
+    if (pl.old_gidx >= 0) {
+      expert_to_slot_[static_cast<std::size_t>(pl.old_gidx)] = -1;
+    }
+    expert_to_slot_[pl.new_gidx] = static_cast<std::int32_t>(pl.slot);
+    slot_to_expert_[pl.slot] = static_cast<std::int32_t>(pl.new_gidx);
+    pinned_step_[pl.slot] = step_id_;
+  }
+  return bypass_changed;
 }
 
 HyprexStatsSnapshot HyprexArena::stats() const noexcept {
@@ -575,12 +612,12 @@ HyprexStatsSnapshot HyprexArena::stats() const noexcept {
       .arena_slots = num_slots_,
       .total_tiered_experts = n_tiered_layers_ * experts_per_layer_,
       .arena_bytes = arena_bytes_,
-      .bypass_bytes = bypass_bytes_,
-      .hits = hits_,
-      .misses = misses_,
-      .prefill_bypass_loads = prefill_bypass_loads_,
-      .ssd_read_bytes = ssd_read_bytes_,
-      .ssd_read_ms = ssd_read_ms_,
+      .bypass_bytes = bypass_bytes_.load(std::memory_order_relaxed),
+      .hits = hits_.load(std::memory_order_relaxed),
+      .misses = misses_.load(std::memory_order_relaxed),
+      .prefill_bypass_loads = prefill_bypass_loads_.load(std::memory_order_relaxed),
+      .ssd_read_bytes = ssd_read_bytes_.load(std::memory_order_relaxed),
+      .ssd_read_ms = double(ssd_read_us_.load(std::memory_order_relaxed)) / 1000.0,
   };
 }
 

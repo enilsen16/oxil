@@ -407,13 +407,17 @@ pub fn m5_health_payload(
     } else {
         "metal3_active"
     };
+    let hyprex = model.hyprex_stats().unwrap_or_default();
     let mut diag = snapshot(backend, fb, None);
     if diag.weight_residency_bytes == 0 {
-        diag.weight_residency_bytes = model
-            .mapped_weight_bytes()
-            .saturating_add(model.owned_weight_bytes());
+        diag.weight_residency_bytes = if hyprex.active && hyprex.resident_weight_bytes > 0 {
+            hyprex.resident_weight_bytes
+        } else {
+            model
+                .mapped_weight_bytes()
+                .saturating_add(model.owned_weight_bytes())
+        };
     }
-    let hyprex = model.hyprex_stats().unwrap_or_default();
     let hyprex_json = hyprex.active.then(|| {
         let total = hyprex.hits.saturating_add(hyprex.misses);
         #[allow(clippy::cast_precision_loss)]
@@ -429,6 +433,7 @@ pub fn m5_health_payload(
             "total_tiered_experts": hyprex.total_tiered_experts,
             "arena_bytes": hyprex.arena_bytes,
             "bypass_bytes": hyprex.bypass_bytes,
+            "resident_weight_bytes": hyprex.resident_weight_bytes,
             "hits": hyprex.hits,
             "misses": hyprex.misses,
             "hit_rate": hit_rate,

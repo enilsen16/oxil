@@ -370,7 +370,9 @@ struct WorkloadOut {
     decode: Vec<Vec<f32>>,
     verify: Vec<f32>,
     batch: Vec<f32>,
+    batch_mtp: Vec<f32>,
     post_prefill: Vec<f32>,
+    batch_mtp_bypass_delta: u64,
 }
 
 fn run_workload(
@@ -411,7 +413,34 @@ fn run_workload(
     eng.slot_bind(0)?;
     let mut batch_logits = vec![0.0f32; 2 * vocab];
     let _ = eng.forward_batch(&[0, slot1], &[cur_tok, 17], true, &mut batch_logits)?;
+
+    // 4b. Batched MTP verify B=4, L=4 (`total_T = 16`): MUST be classified as decode (NOT prefill),
+    // so zero misses spill to PrefillBypass when arena_slots >= 16!
+    let slot2 = eng.slot_create(128)?;
+    let slot3 = eng.slot_create(128)?;
+    for (sid, seed) in [(slot2, 7u32), (slot3, 19u32)] {
+        eng.slot_bind(sid)?;
+        let p: Vec<u32> = (0..5u32).map(|i| (i * seed + 3) % 64).collect();
+        let _ = eng.forward(&p, true, false, false, false, &mut tmp)?;
+    }
+    eng.slot_bind(0)?;
+    let bypass_before = eng.hyprex_stats()?.prefill_bypass_loads;
+    let bmtp_toks: Vec<u32> = (0..16u32).map(|i| (i * 5 + 1) % 64).collect();
+    let mut batch_mtp_logits = vec![0.0f32; 16 * vocab];
+    let _ = eng.forward_batch_mtp(
+        &[0, slot1, slot2, slot3],
+        &bmtp_toks,
+        4,
+        true,
+        &mut batch_mtp_logits,
+    )?;
+    let batch_mtp_bypass_delta = eng
+        .hyprex_stats()?
+        .prefill_bypass_loads
+        .saturating_sub(bypass_before);
     eng.slot_destroy(slot1)?;
+    eng.slot_destroy(slot2)?;
+    eng.slot_destroy(slot3)?;
 
     // 5. Post-decode prefill T=20 (verifies PrefillBypass runs cleanly after decode warmed cache).
     let prompt3: Vec<u32> = (0..20u32).map(|i| (i * 11 + 19) % 64).collect();
@@ -430,7 +459,9 @@ fn run_workload(
         decode: decode_logits,
         verify: verify_logits,
         batch: batch_logits,
+        batch_mtp: batch_mtp_logits,
         post_prefill: post_prefill_logits,
+        batch_mtp_bypass_delta,
     })
 }
 
@@ -514,6 +545,14 @@ fn verify_format_bit_exact(
             "{tag}: expected PrefillBypass activity: {st:?}"
         );
         assert!(st.ssd_read_bytes > 0, "{tag}: expected F_NOCACHE SSD reads");
+        assert!(
+            st.resident_weight_bytes > 0,
+            "{tag}: expected non-zero resident_weight_bytes"
+        );
+        assert_eq!(
+            out.batch_mtp_bypass_delta, 0,
+            "{tag}: B=4 L=4 (total_T=16) batch_mtp must run as decode, not PrefillBypass"
+        );
         out
     };
 
@@ -539,6 +578,11 @@ fn verify_format_bit_exact(
         &format!("{tag}_batch_B2"),
         &ref_out.batch,
         &hyprex_out.batch,
+    );
+    assert_bit_exact(
+        &format!("{tag}_batch_mtp_B4L4"),
+        &ref_out.batch_mtp,
+        &hyprex_out.batch_mtp,
     );
     assert_bit_exact(
         &format!("{tag}_post_prefill_T20"),

@@ -334,8 +334,9 @@ M5StepOut m5_forward_core(
                 L, T);
           }
         } else {
+          const bool hyprex_prefill = (T >= 16u && !save_spec_snapshots);
           m5_hyprex_run_moe_block(
-              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, any_probe);
+              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, hyprex_prefill, any_probe);
         }
 
         m5_encode_wide_write_read_next(

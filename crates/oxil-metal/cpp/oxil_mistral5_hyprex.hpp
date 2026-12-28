@@ -78,6 +78,7 @@ void m5_hyprex_run_moe_block(
     std::size_t n_slots,
     const M5ScratchLayout& L,
     std::uint32_t T,
+    bool is_prefill,
     bool any_probe);
 
 #endif

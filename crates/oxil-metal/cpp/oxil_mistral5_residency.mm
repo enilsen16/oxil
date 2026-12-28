@@ -590,6 +590,10 @@ void Mistral5EngineImpl::mark_slot_bucket_dirty(std::uint32_t slot_id) {
 void Mistral5EngineImpl::clear_slot_bucket(std::uint32_t slot_id) {
 #if OXIL_HAS_METAL32_SDK
   const std::size_t b = slot_id & (kSlotResBuckets - 1u);
+  if (OxilContext::instance().m4_poisoned()) {
+    slot_bucket_dirty[b] = true;
+    return;
+  }
   if (@available(macOS 15.0, *)) {
     if (slot_bucket_res_set[b]) {
       [slot_bucket_res_set[b] removeAllAllocations];
@@ -626,7 +630,11 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
   };
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
-    if (!OxilContext::instance().caps().has_residency_set) { attach_m3_indirect(); return; }
+    if (!OxilContext::instance().caps().has_residency_set ||
+        OxilContext::instance().m4_poisoned()) {
+      attach_m3_indirect();
+      return;
+    }
     id<MTLDevice> dev = OxilContext::instance().device();
     // Tier 1: immutable model weights (committed ONCE at boot!)
     if (weights_res_dirty) {

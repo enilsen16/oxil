@@ -47,59 +47,33 @@ inline std::size_t align_page(std::size_t n) {
 
 Mistral5EngineImpl::~Mistral5EngineImpl() {
   @autoreleasepool {
+    const bool poisoned = OxilContext::instance().m4_poisoned();
     stream.reset();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
-      for (std::size_t i = 0u; i < stages.size(); ++i) {
-        auto& st = stages[i];
-        if (st.res_set) {
-          if (i == 0u && stage0_res_requested) [st.res_set endResidency];
-          [st.res_set removeAllAllocations];
-          [st.res_set commit];
-          st.res_set = nil;
-        }
-      }
-      stage0_res_requested = false;
-      if (mtp_res_set) {
-        if (mtp_res_requested) [mtp_res_set endResidency];
-        [mtp_res_set removeAllAllocations];
-        [mtp_res_set commit];
-        mtp_res_set = nil;
-      }
-      mtp_res_requested = false;
-      if (scratch_res_set) {
-        if (scratch_res_requested) [scratch_res_set endResidency];
-        [scratch_res_set removeAllAllocations];
-        [scratch_res_set commit];
-        scratch_res_set = nil;
-      }
-      scratch_res_requested = false;
-      for (std::size_t b = 0u; b < kSlotResBuckets; ++b) {
-        if (slot_bucket_res_set[b]) {
-          [slot_bucket_res_set[b] removeAllAllocations];
-          [slot_bucket_res_set[b] commit];
-          slot_bucket_res_set[b] = nil;
-        }
-      }
+      auto retired = poisoned ? std::make_shared<std::vector<id<MTLResidencySet>>>() : nullptr;
+      auto drop_rs = [&](id<MTLResidencySet> __strong& rs, bool end_res) {
+        if (!rs) return;
+        if (poisoned) { retired->push_back(rs); }
+        else { if (end_res) [rs endResidency]; [rs removeAllAllocations]; [rs commit]; }
+        rs = nil;
+      };
+      for (std::size_t i = 0u; i < stages.size(); ++i) drop_rs(stages[i].res_set, i == 0u && stage0_res_requested);
+      drop_rs(mtp_res_set, mtp_res_requested);
+      drop_rs(scratch_res_set, scratch_res_requested);
+      for (auto& sr : slot_bucket_res_set) drop_rs(sr, false);
+      if (retired && !retired->empty()) OxilContext::instance().retire_owned(std::move(retired));
+      stage0_res_requested = mtp_res_requested = scratch_res_requested = false;
     }
 #endif
-    stages.clear();
-    blocks.clear();
-    mtp = M5GpuMtp{};
-    lm_head = M5GpuLinear{};
-    wide_readout_logit = M5BufRef{};
-    final_norm = M5BufRef{};
-    mtp_weight_bufs.clear();
-    slots.clear();
-    active_small_slab = nil;
-    hyprex.reset();
+    stages.clear(); blocks.clear(); mtp = M5GpuMtp{}; lm_head = M5GpuLinear{};
+    wide_readout_logit = M5BufRef{}; final_norm = M5BufRef{};
+    mtp_weight_bufs.clear(); slots.clear(); active_small_slab = nil; hyprex.reset();
     ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
-      sh.windows.clear();
-      sh.straddle_bufs.clear();
-      if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
-        ::munmap(sh.mmap_ptr, sh.mmap_len);
-        sh.mmap_ptr = nullptr;
+      sh.windows.clear(); sh.straddle_bufs.clear();
+      if (!poisoned && sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
+        ::munmap(sh.mmap_ptr, sh.mmap_len); sh.mmap_ptr = nullptr;
       }
     }
     shards.clear();
@@ -184,6 +158,17 @@ Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle) {
     throw std::runtime_error("oxil-metal m5: invalid engine handle");
   }
   return it->second.get();
+}
+
+bool m5_read_hyprex_stats_lockfree(
+    std::uint64_t handle, HyprexStatsSnapshot& out, std::uint64_t& out_resident_bytes) {
+  std::lock_guard<std::mutex> lk(m5_engines_mu());
+  auto& map = m5_engines_map();
+  auto it = map.find(handle);
+  if (it == map.end() || !it->second->hyprex) return false;
+  out = it->second->hyprex->stats();
+  out_resident_bytes = it->second->hyprex_resident_weight_bytes;
+  return true;
 }
 
 std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
@@ -304,6 +289,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const M5HyprexPlan hyprex_plan = m5_hyprex_plan_init(*eng, init);
     eng->hyprex_tight_dense = hyprex_plan.enabled;
     std::vector<HyprexExpertSpec> hyprex_specs;
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
     if (hyprex_plan.enabled) {
       hyprex_specs.reserve(
           std::size_t(hyprex_plan.tiered_moe_layers) * std::size_t(eng->moe_num_experts));
@@ -323,6 +309,9 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     expert_block_bufs.reserve(init.blocks.size());
 
     for (const auto& bd : init.blocks) {
+      const bool is_pinned_moe_block =
+          hyprex_plan.enabled && (bd.ffn_kind == 2u) && (moe_ord < hyprex_plan.pinned_moe_layers);
+      eng->hyprex_tight_dense = hyprex_plan.enabled && !is_pinned_moe_block;
       std::vector<id<MTLBuffer>> bbufs;
       std::vector<id<MTLBuffer>> ebufs;
       M5GpuBlock gb;
@@ -416,6 +405,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       eng->blocks.push_back(std::move(gb));
     }
 
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
     if (hyprex_plan.enabled) {
       std::vector<id<MTLBuffer>> fixed_and_pinned = head_bufs;
       for (std::size_t bi = 0u; bi < dense_block_bufs.size(); ++bi) {
@@ -661,6 +651,15 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           m5_dedup_bufs(eng->mtp_weight_bufs);
         }
       }
+    }
+
+    if (eng->hyprex && !eng->stages.empty()) {
+      std::vector<id<MTLBuffer>> res_u = eng->stages[0].weight_bufs;
+      res_u.insert(res_u.end(), eng->mtp_weight_bufs.begin(), eng->mtp_weight_bufs.end());
+      m5_dedup_bufs(res_u);
+      std::uint64_t res_b = 0ULL;
+      for (id<MTLBuffer> b : res_u) res_b += static_cast<std::uint64_t>(b.length);
+      eng->hyprex_resident_weight_bytes = res_b;
     }
 
     std::lock_guard<std::mutex> lk(m5_engines_mu());

@@ -472,7 +472,7 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
               sc, L_sc.norm1, sc, L_sc.norm2, sc, L_sc.upd1, sc, L_sc.upd2, L_sc, total_T);
         } else {
           m5_hyprex_run_moe_block(
-              *eng, s, psos, b, si, slot_ids.data(), B, L_sc, total_T, false);
+              *eng, s, psos, b, si, slot_ids.data(), B, L_sc, total_T, false, false);
         }
 
         m5_encode_wide_write_read_next(

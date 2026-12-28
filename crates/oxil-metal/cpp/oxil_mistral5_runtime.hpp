@@ -331,6 +331,7 @@ struct Mistral5EngineImpl {
 
   // HYPREX v1 tiered expert cache (`nullptr` when full model fits in RAM -> 0% overhead).
   bool hyprex_tight_dense = false;
+  std::uint64_t hyprex_resident_weight_bytes = 0;
   std::unique_ptr<HyprexArena> hyprex;
 
   // Shared step-transient buffers (reused across slots on single stream)
@@ -443,6 +444,8 @@ struct M5ScratchLayout {
 };
 
 Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle);
+bool m5_read_hyprex_stats_lockfree(
+    std::uint64_t handle, HyprexStatsSnapshot& out, std::uint64_t& out_resident_bytes);
 
 // Zero-copy window + small-tensor slab resolvers & stage partitioner (`oxil_mistral5_residency.mm`)
 M5BufRef m5_resolve_buf_ref(

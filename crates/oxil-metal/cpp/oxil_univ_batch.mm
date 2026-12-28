@@ -290,7 +290,7 @@ void UnivEngineImpl::run_batch_forward(
           }
           stream->use_resources(m3_kv_refs, MTLResourceUsageRead);
         }
-        if (!(stream->using_metal4() && oxil_attn_nax_decode_ok() &&
+        if (!(stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
               encode_univ_attn_nax_decode_indirect(*stream, q_buf, attn_out, po, pm, pl, lanes_li, plan_buf, ag_bind, head_dim))) {
           stream->set_pipeline(psos.attn_gqa_m1_indirect);
           stream->set_buffer(q_buf, 0); stream->set_buffer(attn_out, 1);

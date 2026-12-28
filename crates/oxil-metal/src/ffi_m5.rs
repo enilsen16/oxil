@@ -35,6 +35,7 @@ pub(crate) mod raw_m5 {
         total_tiered_experts: u32,
         arena_bytes: u64,
         bypass_bytes: u64,
+        resident_weight_bytes: u64,
         hits: u64,
         misses: u64,
         prefill_bypass_loads: u64,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -178,7 +179,7 @@ class HyprexArena {
   std::vector<Slab> bypass_slabs_;
   std::uint32_t bypass_slots_per_slab_ = 0u;
   std::uint32_t bypass_total_slots_ = 0u;
-  std::uint64_t bypass_bytes_ = 0u;
+  std::atomic<std::uint64_t> bypass_bytes_{0u};
 
   // Global decayed-LFU directory over `n_tiered_layers_ * experts_per_layer_` logical experts.
   std::vector<std::int32_t> expert_to_slot_;
@@ -190,12 +191,12 @@ class HyprexArena {
   std::uint64_t step_id_ = 0u;
   std::uint64_t decode_ticks_ = 0u;
 
-  // Live telemetry counters.
-  std::uint64_t hits_ = 0u;
-  std::uint64_t misses_ = 0u;
-  std::uint64_t prefill_bypass_loads_ = 0u;
-  std::uint64_t ssd_read_bytes_ = 0u;
-  double ssd_read_ms_ = 0.0;
+  // Live lock-free telemetry counters (read safely from `/health` without locking engine mutex).
+  std::atomic<std::uint64_t> hits_{0u};
+  std::atomic<std::uint64_t> misses_{0u};
+  std::atomic<std::uint64_t> prefill_bypass_loads_{0u};
+  std::atomic<std::uint64_t> ssd_read_bytes_{0u};
+  std::atomic<std::uint64_t> ssd_read_us_{0u};
 };
 
 #endif
