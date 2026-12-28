@@ -35,6 +35,8 @@ struct M5HyprexPlan {
   std::uint32_t tiered_moe_layers = 0u;
   std::uint64_t total_budget_bytes = 0u;
   std::uint64_t max_slab_bytes_override = 0u;
+  std::uint32_t arena_slots_override = 0u;
+  bool has_arena_slots_override = false;
 };
 
 // Decides before weight resolution whether HYPREX activates for this Mistral 5 checkpoint.

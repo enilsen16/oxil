@@ -63,6 +63,16 @@ bool hyprex_env_disabled() noexcept {
   return v && v[0] != '\0' && v[0] != '0';
 }
 
+bool parse_env_u32(const char* name, std::uint32_t& out) noexcept {
+  const char* v = std::getenv(name);
+  if (!v || v[0] == '\0') return false;
+  char* end = nullptr;
+  const unsigned long val = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') return false;
+  out = static_cast<std::uint32_t>(val);
+  return true;
+}
+
 std::uint64_t estimate_linear_bytes(const M5LinearDesc& d, bool quant_fp8) noexcept {
   if (d.out_dim == 0u || d.in_dim == 0u) return 0ULL;
   const std::uint64_t N = d.out_dim;
@@ -173,7 +183,30 @@ M5HyprexPlan m5_hyprex_plan_init(
   const std::uint64_t ws_hw = OxilContext::instance().caps().recommended_working_set_bytes;
   const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws_hw) * 0.92);
   const std::uint64_t explicit_budget = parse_env_budget_bytes();
+  std::uint32_t explicit_pinned = 0u;
+  std::uint32_t explicit_slots = 0u;
+  const bool has_explicit_pinned = parse_env_u32("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);
+  const bool has_explicit_slots = parse_env_u32("OXIL_HYPREX_ARENA_SLOTS", explicit_slots);
   const std::uint64_t est_total = est_dense + est_experts;
+
+  // Deterministic override for tests / tuning (`OXIL_HYPREX_PINNED_LAYERS` + `OXIL_HYPREX_ARENA_SLOTS`).
+  if (has_explicit_pinned || has_explicit_slots) {
+    const std::uint32_t pinned = has_explicit_pinned
+        ? std::min<std::uint32_t>(explicit_pinned, n_moe - 1u)
+        : 0u;
+    const std::uint32_t tiered = n_moe - pinned;
+    plan.enabled = true;
+    plan.total_moe_layers = n_moe;
+    plan.pinned_moe_layers = pinned;
+    plan.tiered_moe_layers = tiered;
+    plan.total_budget_bytes = explicit_budget;
+    plan.max_slab_bytes_override = parse_env_slab_override_bytes();
+    plan.arena_slots_override = has_explicit_slots
+        ? explicit_slots
+        : (tiered * eng.moe_num_experts) / 2u;
+    plan.has_arena_slots_override = true;
+    return plan;
+  }
 
   // Zero-overhead invariant: when the entire model fits in 92% working set and no explicit
   // `OXIL_HYPREX_BUDGET_{GB,MB}` override is requested, stay on the untouched full-RAM path.
@@ -328,9 +361,14 @@ void m5_hyprex_finalize_arena(
   std::uint64_t fixed_plus_pinned = 0ULL;
   for (id<MTLBuffer> b : dedup) fixed_plus_pinned += static_cast<std::uint64_t>(b.length);
 
-  const std::uint64_t arena_budget = (plan.total_budget_bytes > fixed_plus_pinned)
+  std::uint64_t arena_budget = (plan.total_budget_bytes > fixed_plus_pinned)
       ? (plan.total_budget_bytes - fixed_plus_pinned)
       : 0ULL;
+  if (plan.has_arena_slots_override && !specs.empty()) {
+    std::uint64_t max_slot = 0ULL;
+    for (const auto& sp : specs) max_slot = std::max<std::uint64_t>(max_slot, sp.slot_bytes);
+    arena_budget = std::uint64_t(plan.arena_slots_override) * align64_h(max_slot);
+  }
 
   std::vector<std::string> paths;
   paths.reserve(init.shard_paths.size());

@@ -571,6 +571,14 @@ mod tests {
     }
 
     #[test]
+    fn m5_hyprex_arena_multislab_and_bypass_selftest() {
+        assert!(
+            hyprex_selftest().is_ok(),
+            "HYPREX v1 multi-slab / DLFU / PrefillBypass selftest failed"
+        );
+    }
+
+    #[test]
     fn m5_metal4_hypic_gdp_affine_exact_parity() {
         let rel_l2 = verify_hypic_gdp();
         assert!(
