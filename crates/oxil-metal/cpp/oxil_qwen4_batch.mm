@@ -183,6 +183,9 @@ Qwen4StepOut run_qwen4_batch_impl(
     scan_lin(plan.final_hc.up_proj);
 
     const bool has_ple_input = (ple_emb_buf != 0ULL) || !ple_emb_inline.empty();
+    if (plan.hyprex_handle != 0ULL) {
+      throw std::invalid_argument("oxil_metal_qwen4_forward_batch_step unsupported with HYPREX tiered experts");
+    }
     for (std::uint32_t li = 0u; li < n_layers; ++li) {
       const auto& ly = plan.layers[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);

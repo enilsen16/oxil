@@ -435,6 +435,9 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             }
             ResolvedPleBacking::Mmap => 24 * 1024 * 1024 * 1024,
         };
+        let hyprex_disabled =
+            std::env::var("OXIL_NO_HYPREX").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        let hyprex_eligible = !hyprex_disabled && !ckpt_is_compact;
         if phys_ram > 0 && phys_ram < min_recommended_ram {
             match resolved_ple {
                 ResolvedPleBacking::Ram => warn!(
@@ -442,6 +445,12 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
                     ple_offload = resolved_ple.as_label(),
                     ckpt_bits = ?ckpt_bits,
                     "Unified RAM is tight for this model + PLE mode; pass --ple-offload mmap to save ~10.8-21 GiB with KL=0"
+                ),
+                ResolvedPleBacking::Mmap if hyprex_eligible => info!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "HYPREX will automatically tier Qwen4 MoE experts from SSD to stay swap-free under unified RAM ceiling"
                 ),
                 ResolvedPleBacking::Mmap => warn!(
                     system_ram_gib = phys_ram / (1024 * 1024 * 1024),
@@ -452,6 +461,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             }
         }
         let skip_auto_dflash_tight_ram = cli.dflash_dir.is_none()
+            && !hyprex_eligible
             && phys_ram > 0
             && phys_ram <= 40 * 1024 * 1024 * 1024
             && matches!(ckpt_bits, Some(b) if b >= 6);

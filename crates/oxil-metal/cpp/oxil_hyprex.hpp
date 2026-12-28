@@ -13,7 +13,7 @@
 
 namespace oxil::metal {
 
-// Format-agnostic sub-tensor descriptor inside a shard file (MXFP4=4, GGML=2, Q3/Affine=6, FITQ=8).
+// Format-agnostic sub-tensor descriptor inside a shard file (MXFP4=4, GGML=2, Q3/Affine=6, FITQ=8, Qwen4=9).
 struct HyprexSubTensor {
   std::uint32_t shard_idx = 0u;
   std::uint64_t file_off = 0u;
@@ -22,7 +22,7 @@ struct HyprexSubTensor {
 };
 
 struct HyprexExpertSpec {
-  static constexpr std::uint32_t kMaxSub = 8u;
+  static constexpr std::uint32_t kMaxSub = 10u;
   std::uint32_t n_sub = 0u;
   std::uint32_t slot_bytes = 0u;
   std::uint32_t meta0 = 0u;

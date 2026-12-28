@@ -1,4 +1,5 @@
 #import "oxil_qwen4_prefill.hpp"
+#import "oxil_qwen4_hyprex.hpp"
 #import "oxil_qgemm.hpp"
 #import "oxil_qgemm_a9_reg.hpp"
 #import "oxil_qwen4_batch_spec.hpp"
@@ -123,14 +124,17 @@ Qwen4LinearTmp bind_linear_tmp(const BufRef& slab, std::uint32_t M, std::uint32_
   return t;
 }
 
-void attach_prefill_residency(
+}  // namespace
+
+void attach_q4_prefill_residency(
     Qwen4Runtime& rt, OxilCommandStream& s0, OxilCommandStream* s1,
     rust::Slice<const Qwen4LayerCacheDesc> caches, rust::Slice<const Qwen4PrefillCapDesc> caps,
+    std::uint64_t hyprex_handle,
     std::uint64_t extra0, std::uint64_t extra1, std::uint64_t extra2, std::uint64_t extra3) {
   if (!s0.using_metal4()) return;
   std::vector<id<MTLBuffer>> stable, step;
   stable.reserve(caches.size() * 10u + 16u);
-  step.reserve(caps.size() * 7u + 8u);
+  step.reserve(caps.size() * 7u + 12u);
   auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
     if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
   };
@@ -154,8 +158,11 @@ void attach_prefill_residency(
     push_raw(step, c.k_norm_buf);     push_raw(step, c.g_decay_buf); push_raw(step, c.beta_buf);
     push_raw(step, c.s_seam_buf);
   }
+  if (hyprex_handle != 0ULL) q4_hyprex_append_bypass_buffers(hyprex_handle, step);
   rt.transient_res.attach(s0, s1, stable, step, "oxil.metal.qwen4");
 }
+
+namespace {
 
 void encode_q4_lm_head_prefill(
     OxilCommandStream& stream, OxilArena& arena, const Qwen4PlanDesc& plan,
@@ -597,8 +604,10 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
     const std::uint64_t priv_need = persist_bytes + union_bytes + aux_bytes + lm_extra_b + (2ULL << 20);
     const std::uint64_t argmax_b = align256(M64 * 4ULL + 128ULL), tok_b = align256(M64 * 4ULL);
     const std::uint64_t inline_ple_b = static_cast<std::uint64_t>(ple_emb_inline.size()) * 2ULL;
-    const std::uint64_t shared_need = std::max<std::uint64_t>(64ULL << 10, argmax_b + tok_b + align256(inline_ple_b));
-
+    const std::uint64_t hx_sh_base = argmax_b + tok_b + align256(inline_ple_b);
+    const std::uint64_t hx_topk_b = align256(M64 * d.max_topk * 4ULL);
+    const std::uint64_t hx_sh_bytes = (plan.hyprex_handle != 0ULL) ? (hx_topk_b + (16ULL << 10)) : 0ULL;
+    const std::uint64_t shared_need = std::max<std::uint64_t>(64ULL << 10, hx_sh_base + hx_sh_bytes);
     OxilArena& arena = rt.ensure_arena(priv_need, shared_need);
     rt.ensure_plan_pinned(plan);
 
@@ -612,15 +621,23 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
       eff_ple_buf = ple_sh.mtl_buf; eff_ple_off = ple_sh.offset; step_ple_buf = 0ULL;
     }
 
-    const Qwen4PrefillScratch psc = bind_prefill_scratch(
+    Qwen4PrefillScratch psc = bind_prefill_scratch(
         arena, d, M, H, HC, total_taps, taps_out_buf, taps_out_off, argmax_shared, union_bytes, aux_bytes);
+    const std::uint64_t hx_topk_off = hx_sh_base, hx_l1_slot = hx_sh_base + hx_topk_b;
+    const std::uint64_t hx_l1_ms = hx_l1_slot + 4096ULL, hx_l1_mb = hx_l1_ms + 4096ULL, hx_l1_mb16 = hx_l1_mb + 4096ULL;
+    if (plan.hyprex_handle != 0ULL) {
+      psc.moe_topk_ids = arena.shared_ref(hx_topk_off, M64 * d.max_topk * 4ULL);
+      psc.l1_sc.moe_slot_info = arena.shared_ref(hx_l1_slot, 1024ULL * 4ULL);
+      psc.l1_sc.moe_meta_s = arena.shared_ref(hx_l1_ms, 292ULL * 3ULL * 4ULL);
+      psc.l1_sc.moe_meta_b = arena.shared_ref(hx_l1_mb, 292ULL * 3ULL * 4ULL);
+      psc.l1_sc.moe_meta_b16 = arena.shared_ref(hx_l1_mb16, 36ULL * 3ULL * 4ULL);
+    }
     rt.snap.gen = 0ULL;
     oxil_qwen4_batch_spec_invalidate();
-
     OxilCommandStream& kick_ref = rt.ensure_kick(opts.prefer_metal4);
     OxilCommandStream& body_ref = rt.ensure_body(opts.prefer_metal4);
     const bool both_m4 = kick_ref.using_metal4() && body_ref.using_metal4();
-    const std::uint32_t kick_end = (n_layers >= 8u) ? 4u : 0u;
+    const std::uint32_t kick_end = (n_layers >= 8u && plan.hyprex_handle == 0ULL) ? 4u : 0u;
     OxilCommandStream& kick_stream = both_m4 ? kick_ref : rt.ensure_kick(false);
     OxilCommandStream& body_stream = both_m4 ? body_ref : rt.ensure_body(false);
     struct DualStreamGuard {
@@ -631,10 +648,10 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
     if (kick_end > 0u) {
       kick_stream.begin(); body_stream.begin();
       if (both_m4) body_stream.barrier_queue_dispatch();
-      attach_prefill_residency(rt, kick_stream, &body_stream, caches, caps, step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+      attach_q4_prefill_residency(rt, kick_stream, &body_stream, caches, caps, plan.hyprex_handle, step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
     } else {
       body_stream.begin();
-      attach_prefill_residency(rt, body_stream, nullptr, caches, caps, step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+      attach_q4_prefill_residency(rt, body_stream, nullptr, caches, caps, plan.hyprex_handle, step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
     }
     OxilCommandStream* cur_s = (kick_end > 0u) ? &kick_stream : &body_stream;
 
@@ -684,7 +701,10 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
         const BufRef inj_b_1{psc.inj_b.mtl_buf, psc.inj_b.offset, HC64 * 2ULL};
         encode_q4_hc_block(*cur_s, arena, ly.mlp_hc, psc.l1_sc, h_in_1, &br_1, &inj_a_1,
             h_alt_1, inj_b_1, 1u, H, HC, plan.rms_norm_eps, f16, true, -1, total_taps, opts.tap_mode, 0xFFFFFFFFu);
-        encode_q4_moe_block(*cur_s, arena, plan, ly, psc.l1_sc, 1u);
+        if (ly.moe.hyprex_tiered_idx >= 0) {
+          run_q4_moe_hyprex_decode(rt, *cur_s, arena, plan, ly, caches, psc.l1_sc, 1u,
+              step_ple_buf, logits_out_buf, 0ULL, hidden_out_buf, hx_l1_slot, hx_l1_ms, hx_l1_mb, hx_l1_mb16);
+        } else { encode_q4_moe_block(*cur_s, arena, plan, ly, psc.l1_sc, 1u); }
         const BufRef final_dst_1 = (hidden_out_buf != 0ULL) ? BufRef{hidden_out_buf, hidden_out_off, HC64 * H64 * 2ULL} : h_in_1;
         encode_q4_hc_block(*cur_s, arena, plan.final_hc, psc.l1_sc, h_alt_1, &psc.mlp_out, &inj_b_1,
             final_dst_1, psc.inj_a, 1u, H, HC, plan.rms_norm_eps, f16, hidden_out_buf != 0ULL, -1, total_taps, opts.tap_mode, 0xFFFFFFFFu);
@@ -699,7 +719,10 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
       encode_q4_hc_prefill(*cur_s, arena, ly.mlp_hc, psc, cur_hyper, &psc.branch_out, &psc.inj_a,
           alt_hyper, psc.inj_b, M, H, HC, plan.rms_norm_eps, f16, true, -1, total_taps, opts.tap_mode);
       std::swap(cur_hyper, alt_hyper);
-      encode_q4_moe_prefill(*cur_s, arena, plan, ly, psc, M);
+      if (ly.moe.hyprex_tiered_idx >= 0) {
+        run_q4_moe_hyprex_prefill(rt, *cur_s, arena, plan, ly, caches, caps, psc, M,
+            step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf, hx_topk_off);
+      } else { encode_q4_moe_prefill(*cur_s, arena, plan, ly, psc, M); }
       has_pending = true;
     }
 

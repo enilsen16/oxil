@@ -9,6 +9,8 @@ mod ffi;
 mod ffi_asr;
 mod ffi_gpu;
 mod ffi_m5;
+/// HYPREX tiered MoE expert caching FFI for Qwen4 Direct Metal 3/4.
+pub mod ffi_q4_hyprex;
 mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
 pub mod ffi_qwen4_prefill;

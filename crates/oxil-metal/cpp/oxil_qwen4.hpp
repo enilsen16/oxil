@@ -167,6 +167,7 @@ struct Qwen4Runtime {
   std::uint64_t pinned_embed = 0;
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_n_layers = 0;
+  std::uint64_t pinned_hyprex = 0;
   std::uint64_t pinned_epoch = 0;
   std::uint64_t next_snap_gen = 1;
   std::uint64_t pinned_scratch_bufs[2] = {0ULL, 0ULL};
@@ -189,7 +190,8 @@ struct Qwen4Runtime {
       std::uint64_t extra0,
       std::uint64_t extra1,
       std::uint64_t extra2,
-      std::uint64_t extra3 = 0ULL);
+      std::uint64_t extra3 = 0ULL,
+      std::uint64_t hyprex_handle = 0ULL);
 };
 
 enum OxilProfStage : std::uint32_t {

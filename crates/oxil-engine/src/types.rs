@@ -90,6 +90,7 @@ pub struct EngineConfig {
 
 /// Static metadata about the loaded model exposed to `/health` and `/v1/models`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LoadedModelInfo {
     /// Model identifier from checkpoint directory name.
     pub model_id: String,
@@ -113,6 +114,8 @@ pub struct LoadedModelInfo {
     pub ple_backing: ResolvedPleBacking,
     /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
     pub decode_backend: String,
+    /// Whether HYPREX SSD-tiered MoE expert caching is active on this model.
+    pub hyprex_active: bool,
     /// Resolved maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
     pub max_batch_size: usize,
     /// Startup load + `Quest` shader warmup duration in seconds.

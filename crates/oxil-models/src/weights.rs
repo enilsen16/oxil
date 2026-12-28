@@ -545,6 +545,27 @@ impl WeightStore {
     fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
         self.open_mmap_shard_for_key(key)?.view_2d(key)
     }
+
+    pub(crate) fn safetensors_keys(&self) -> impl Iterator<Item = &str> {
+        self.weight_map.keys().map(String::as_str)
+    }
+
+    pub(crate) fn safetensors_tensor_location(
+        &mut self,
+        key: &str,
+    ) -> Result<(PathBuf, crate::safetensors_catalog::TensorMeta), ModelError> {
+        let shard = self
+            .weight_map
+            .get(key)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        let path = self.model_dir.join(shard);
+        let meta = self
+            .open_mmap_shard_for_key(key)?
+            .meta(key)
+            .cloned()
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
+        Ok((path, meta))
+    }
 }
 
 fn load_optional_oqh_config(model_dir: &Path) -> Result<Option<OqhConfig>, ModelError> {
@@ -770,15 +791,5 @@ impl LinearWeights {
     }
 }
 
-/// Detects `mlx-lm` pre-sanitized Qwen4 checkpoints (`model.layers.*`) with pre-folded RMSNorms.
-pub(crate) fn detect_pre_folded_norms(weight_map: &HashMap<String, String>) -> bool {
-    weight_map
-        .keys()
-        .any(|k| k.ends_with(".attn_hyper_connection.hc_norm.weight"))
-        && !weight_map.keys().any(|k| {
-            k.starts_with("language_model.")
-                || k.starts_with("model.language_model.")
-                || k.contains(".ngram_embedding.shards.")
-                || k.ends_with(".block_inject_weight.weight")
-        })
-}
+/// Re-exported from `safetensors_catalog` for checkpoint layout detection tests.
+pub(crate) use crate::safetensors_catalog::detect_pre_folded_norms;

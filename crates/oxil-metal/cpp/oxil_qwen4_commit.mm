@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_hyprex.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <cmath>
@@ -240,7 +241,8 @@ void qwen4_wait_before_m4_commit(OxilCommandStream& stream) {
 void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
   const std::uint64_t cur_epoch = OxilContext::instance().weight_residency_epoch();
   if (pinned_epoch == cur_epoch && pinned_embed == plan.embed_tokens.w_buf &&
-      pinned_lm == plan.lm_head.w_buf && pinned_n_layers == plan.layers.size()) {
+      pinned_lm == plan.lm_head.w_buf && pinned_n_layers == plan.layers.size() &&
+      pinned_hyprex == plan.hyprex_handle) {
     return;
   }
   g_qsa_k_idx_ln_bufs.clear();
@@ -280,10 +282,18 @@ void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
     pin_lin(ly.moe.sh_gate_up);
     pin_lin(ly.moe.sh_down);
   }
+  if (plan.hyprex_handle != 0ULL) {
+    std::vector<id<MTLBuffer>> hx_bufs;
+    q4_hyprex_append_pinned_buffers(plan.hyprex_handle, hx_bufs);
+    for (id<MTLBuffer> b : hx_bufs) {
+      if (b) OxilContext::instance().pin_weight_buffer(b);
+    }
+  }
   OxilContext::instance().commit_weight_residency();
   pinned_embed = plan.embed_tokens.w_buf;
   pinned_lm = plan.lm_head.w_buf;
   pinned_n_layers = plan.layers.size();
+  pinned_hyprex = plan.hyprex_handle;
   pinned_epoch = cur_epoch;
   g_qsa_k_idx_epoch = cur_epoch;
 }
@@ -295,7 +305,8 @@ void Qwen4Runtime::attach_transient_residency(
     std::uint64_t extra0,
     std::uint64_t extra1,
     std::uint64_t extra2,
-    std::uint64_t extra3) {
+    std::uint64_t extra3,
+    std::uint64_t hyprex_handle) {
   if (!s0.using_metal4()) return;
   std::vector<id<MTLBuffer>> stable;
   std::vector<id<MTLBuffer>> step;
@@ -340,6 +351,9 @@ void Qwen4Runtime::attach_transient_residency(
   push_step(extra1);
   push_step(extra2);
   push_step(extra3);
+  if (hyprex_handle != 0ULL) {
+    q4_hyprex_append_bypass_buffers(hyprex_handle, step);
+  }
   transient_res.attach(s0, s1, stable, step, "oxil.metal.qwen4");
 }
 

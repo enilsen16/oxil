@@ -82,6 +82,7 @@ impl Drop for WorkerJoinGuard {
 pub(crate) struct InitResult {
     pub(crate) info: LoadedModelInfo,
     pub(crate) vision_cfg: Option<VisionConfig>,
+    pub(crate) hyprex: Option<Arc<oxil_backend::oxil_metal::ffi_q4_hyprex::Qwen4HyprexHandle>>,
 }
 
 /// Unified RAM threshold (`<= 40 GiB`) at or below which loading `MTP` alongside `DFlash2`
@@ -151,7 +152,7 @@ pub(crate) fn init_runtime(
         );
     }
     let effective_enable_mtp = cfg.enable_mtp && !skip_mtp;
-    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
+    let (model, mtp) = Qwen4MoeModel::load_with_options_and_spec(
         &cfg.model_dir,
         Qwen4LoadOptions {
             ple_backing,
@@ -159,6 +160,7 @@ pub(crate) fn init_runtime(
             vision_mode: requested_vision,
         },
         effective_enable_mtp,
+        dflash.is_some(),
     )?;
     let max_context_tokens = model.config().max_position_embeddings;
     let qcfg = model.config();
@@ -175,7 +177,11 @@ pub(crate) fn init_runtime(
     } else {
         cfg.kv_mode
     };
-    let moe_batch_cap = DIRECT_BATCH_MAX_STREAMS.min(256 / qcfg.num_experts_per_tok.max(1));
+    let moe_batch_cap = if model.hyprex_active() {
+        1
+    } else {
+        DIRECT_BATCH_MAX_STREAMS.min(256 / qcfg.num_experts_per_tok.max(1))
+    };
     // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
     // even before lazy on-demand `Qwen4VisionTower` loading.
     let vision_cfg = model.vision_config().cloned();
@@ -268,9 +274,11 @@ pub(crate) fn init_runtime(
             ResolvedPleBacking::Ram
         },
         decode_backend,
+        hyprex_active: model.hyprex_active(),
         max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
     };
+    let hyprex_arc = model.hyprex_handle_arc();
     let runtime = WorkerRuntime {
         backend,
         model,
@@ -322,7 +330,14 @@ pub(crate) fn init_runtime(
         active_requests: shared.active_requests,
         reclaim_pending: shared.reclaim_pending,
     };
-    Ok((runtime, InitResult { info, vision_cfg }))
+    Ok((
+        runtime,
+        InitResult {
+            info,
+            vision_cfg,
+            hyprex: hyprex_arc,
+        },
+    ))
 }
 
 /// Computes a fast, deterministic 16-hex-char `blake3` fingerprint over the checkpoint's config

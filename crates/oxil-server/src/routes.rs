@@ -154,6 +154,11 @@ pub struct HealthResponse {
     pub decode_backend: Option<String>,
     /// Whether Apple10+ Metal 4 Neural Accelerators (NAX) are active on this engine.
     pub nax_active: bool,
+    /// Whether HYPREX SSD-tiered MoE expert caching is active on this engine.
+    pub hyprex_active: bool,
+    /// Live HYPREX tiered expert cache telemetry when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex: Option<serde_json::Value>,
     /// Maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_batch_size: Option<usize>,
@@ -383,11 +388,44 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         decode_backend
     };
 
-    let diag = Some(health_diag::snapshot(
+    let hyprex_stats = state
+        .engine
+        .as_ref()
+        .map(InferenceEngine::hyprex_stats)
+        .unwrap_or_default();
+    let mut diag_snap = health_diag::snapshot(
         qwen4_prefill_backend_label(decode_backend.as_deref()),
         qwen4_m4_fallback_reason(decode_backend.as_deref()),
         None,
-    ));
+    );
+    if hyprex_stats.active && hyprex_stats.resident_weight_bytes > 0 {
+        diag_snap.weight_residency_bytes = hyprex_stats.resident_weight_bytes;
+    }
+    let diag = Some(diag_snap);
+    let hyprex = hyprex_stats.active.then(|| {
+        let total = hyprex_stats.hits.saturating_add(hyprex_stats.misses);
+        #[allow(clippy::cast_precision_loss)]
+        let hit_rate = if total > 0 {
+            ((hyprex_stats.hits as f64) / (total as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "pinned_layers": hyprex_stats.pinned_layers,
+            "tiered_layers": hyprex_stats.tiered_layers,
+            "arena_slots": hyprex_stats.arena_slots,
+            "total_tiered_experts": hyprex_stats.total_tiered_experts,
+            "arena_bytes": hyprex_stats.arena_bytes,
+            "bypass_bytes": hyprex_stats.bypass_bytes,
+            "resident_weight_bytes": hyprex_stats.resident_weight_bytes,
+            "hits": hyprex_stats.hits,
+            "misses": hyprex_stats.misses,
+            "hit_rate": hit_rate,
+            "prefill_bypass_loads": hyprex_stats.prefill_bypass_loads,
+            "ssd_read_bytes": hyprex_stats.ssd_read_bytes,
+            "ssd_read_ms": (hyprex_stats.ssd_read_ms * 100.0).round() / 100.0,
+        })
+    });
 
     let nax_active = decode_backend.as_deref().is_some_and(|b| b.contains("nax"));
     Json(HealthResponse {
@@ -409,6 +447,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ple_offload,
         decode_backend,
         nax_active,
+        hyprex_active: hyprex_stats.active,
+        hyprex,
         max_batch_size,
         active_requests,
         queued_requests,
@@ -561,6 +601,8 @@ mod tests {
                 ple_offload: expected,
                 decode_backend: expected.map(|_| "direct-metal3".to_owned()),
                 nax_active: false,
+                hyprex_active: false,
+                hyprex: None,
                 max_batch_size: expected.map(|_| 16),
                 active_requests: 0,
                 queued_requests: 0,
