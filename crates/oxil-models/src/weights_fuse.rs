@@ -8,6 +8,7 @@ use crate::fitq::{TrellisCode, TrellisMixedSwitchLinear, TrellisSwitchLinear, Tr
 use crate::weights::{EmbeddingWeights, LinearWeights};
 
 /// Stacked `MoE` expert projection supporting both dense (`gather_mm`) and MLX quantized (`gather_qmm`) weights.
+#[derive(Clone)]
 pub enum SwitchLinearWeights {
     /// Unquantized stacked expert matrix `[num_experts, out_features, in_features]`.
     Dense(Tensor),

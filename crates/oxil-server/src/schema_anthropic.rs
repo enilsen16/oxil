@@ -57,6 +57,15 @@ pub struct AnthropicMessagesRequest {
     /// Optional output configuration (`{ "effort": "low" | "medium" | "high" | "max" }`).
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
+    /// Optional speculative-decoding request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Optional bundled-MTP request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Optional DFlash request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 /// Anthropic `output_config` block controlling adaptive reasoning effort and structured output format.

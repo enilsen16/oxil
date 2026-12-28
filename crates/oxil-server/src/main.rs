@@ -21,7 +21,10 @@ use oxil_server::discovery::{
     expand_tilde, has_fitq_file, home_dir, is_loopback_host, resolve_checkpoint_dir,
     resolve_dflash_dir, resolve_ssd_cache_dir,
 };
-use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5, serve_universal};
+use oxil_server::{
+    AppState, ServerDefaults, build_router, is_inkling2_dir, serve_inkling, serve_mistral5,
+    serve_universal,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -340,6 +343,40 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         .await;
     }
 
+    if !cli.no_load {
+        let inkling_dir = if is_inkling2_dir(&model_root) {
+            Some(model_root.clone())
+        } else {
+            oxil_models::discover_model_dirs(&model_root)
+                .into_iter()
+                .find(|d| is_inkling2_dir(d))
+        };
+        if let Some(dir) = inkling_dir {
+            if cli.dflash_dir.is_some() {
+                return Err(
+                    "Inkling 2 text-only backend does not support DFlash2 companion checkpoints (`--dflash-dir`); remove the flag"
+                        .into(),
+                );
+            }
+            if cli.no_mtp {
+                info!(
+                    "Inkling 2 text-only backend active; MTP/DFlash/speculative decoding disabled"
+                );
+            } else {
+                info!("Inkling 2 text-only backend active; bundled MTP weights are ignored");
+            }
+            return serve_inkling(
+                &dir,
+                &cli.host,
+                cli.port,
+                memory_guard,
+                build_server_defaults(&cli),
+                allow_local_media,
+            )
+            .await;
+        }
+    }
+
     if !cli.no_load && UniversalConfig::is_universal_dir(&model_root) {
         let ucfg = UniversalConfig::from_dir(&model_root)?;
         let df_resolved = resolve_dflash_dir(
@@ -420,6 +457,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             .and_then(|c| c.effective_bulk_bits(ckpt_is_fitq));
         let (exp_hidden, exp_vocab) = match parsed_cfg.as_ref().map(|c| &c.architecture) {
             Some(ModelArchitecture::Qwen4Moe(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
+            Some(ModelArchitecture::Inkling2Loop(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
             _ => (None, None),
         };
         let resolved_ple = ple_offload.resolve_for_model(phys_ram, ckpt_bits);

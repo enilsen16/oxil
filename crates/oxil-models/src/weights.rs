@@ -148,6 +148,12 @@ impl WeightStore {
         self.fitq.as_ref().map(FitqWeightSource::names)
     }
 
+    /// Returns all tensor keys in the checkpoint weight map.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        self.weight_map.keys().cloned().collect()
+    }
+
     /// Returns `true` if `key` exists in the checkpoint index.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
@@ -572,6 +578,7 @@ fn resolve_or_default(quant_map: &QuantizationMap, prefix: &str) -> Quantization
 }
 
 /// Linear projection supporting both full-precision and MLX quantized weights.
+#[derive(Clone)]
 pub enum LinearWeights {
     /// Unquantized weight matrix `[out_features, in_features]`.
     Dense(Tensor),

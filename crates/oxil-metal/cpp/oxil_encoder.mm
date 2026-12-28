@@ -153,6 +153,23 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
         [enc_m4_ setArgumentTable:arg_table_];
         return;
       }
+      if (wait_ev && wait_val > 0ULL) {
+        [OxilContext::instance().queue_m4() waitForEvent:wait_ev value:wait_val];
+      }
+      ring_slot_ ^= 1u;
+      uniform_cursor_ = 0;
+      [alloc_m4_[ring_slot_] reset];
+      [cb_m4_ beginCommandBufferWithAllocator:alloc_m4_[ring_slot_]];
+      cb_open_ = true;
+      if (attach_weights_) ctx.attach_weight_residency_cb_m4(cb_m4_);
+      enc_m4_ = [cb_m4_ computeCommandEncoder];
+      if (!enc_m4_) {
+        [cb_m4_ endCommandBuffer];
+        cb_open_ = false;
+        throw std::runtime_error("oxil-metal: failed to create MTL4ComputeCommandEncoder");
+      }
+      [enc_m4_ setArgumentTable:arg_table_];
+      return;
     }
 #endif
   }
@@ -379,6 +396,33 @@ void OxilCommandStream::commit() {
   }
   cb_open_ = false;
   if (cb_m3_) {
+    [cb_m3_ commit];
+    committed_pending_ = true;
+  }
+}
+
+void OxilCommandStream::commit_with_external_signal(
+    id<MTLEvent> event, std::uint64_t value) {
+  if (!event) {
+    commit();
+    return;
+  }
+  if (use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      commit();
+      [OxilContext::instance().queue_m4() signalEvent:event value:value];
+      return;
+    }
+#endif
+  }
+  if (enc_m3_) {
+    [enc_m3_ endEncoding];
+    enc_m3_ = nil;
+  }
+  cb_open_ = false;
+  if (cb_m3_) {
+    [cb_m3_ encodeSignalEvent:event value:value];
     [cb_m3_ commit];
     committed_pending_ = true;
   }

@@ -107,13 +107,15 @@ pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
         let cfg = ModelConfig::from_dir(effective_root)
             .map_err(|e| format!("invalid checkpoint at {}: {e}", effective_root.display()))?;
         return match cfg.architecture {
-            ModelArchitecture::Qwen4Moe(_) => Ok(if is_direct_fitq {
-                root.to_path_buf()
-            } else {
-                effective_root.to_path_buf()
-            }),
+            ModelArchitecture::Qwen4Moe(_) | ModelArchitecture::Inkling2Loop(_) => {
+                Ok(if is_direct_fitq {
+                    root.to_path_buf()
+                } else {
+                    effective_root.to_path_buf()
+                })
+            }
             ModelArchitecture::Unsupported { model_type } => Err(format!(
-                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
+                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `inkling2_loop`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
                 effective_root.display()
             )),
         };
@@ -122,7 +124,9 @@ pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
     for dir in discover_model_dirs(root) {
         if let Ok(cfg) = ModelConfig::from_dir(&dir) {
             match cfg.architecture {
-                ModelArchitecture::Qwen4Moe(_) => return Ok(dir),
+                ModelArchitecture::Qwen4Moe(_) | ModelArchitecture::Inkling2Loop(_) => {
+                    return Ok(dir);
+                }
                 ModelArchitecture::Unsupported { model_type } => {
                     skipped.push(format!("{} ({model_type})", cfg.model_id));
                 }

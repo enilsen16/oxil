@@ -332,7 +332,7 @@ const fn build_usage(u: UsageStats) -> OpenAiUsage {
     }
 }
 
-async fn collect_json_response(
+pub(crate) async fn collect_json_response(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     id: String,
     created: u64,
@@ -406,7 +406,7 @@ async fn collect_json_response(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_sse_response(
+pub(crate) fn build_sse_response(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     cancel: CancellationToken,
     id: String,

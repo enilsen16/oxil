@@ -5,9 +5,12 @@ pub mod cohere_asr;
 /// Lock-free Metal performance flight recorder and offset-8 parity verification probes.
 pub mod diag;
 mod fail_fast;
+/// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).
+pub mod inkling;
 mod ffi;
 mod ffi_asr;
 mod ffi_gpu;
+mod ffi_inkling;
 mod ffi_m5;
 mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).

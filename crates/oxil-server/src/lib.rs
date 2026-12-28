@@ -6,6 +6,8 @@ mod compat;
 mod constraints;
 pub mod discovery;
 pub mod health_diag;
+mod inkling_routes;
+mod inkling_worker;
 mod mistral5_anthropic;
 mod mistral5_batch;
 mod mistral5_batch_mtp;
@@ -24,6 +26,7 @@ mod univ_batch;
 mod univ_batch_spec;
 mod univ_routes;
 
+pub use inkling_routes::{InklingAppState, build_inkling_router, is_inkling2_dir, serve_inkling};
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
 pub use routes::{
     ApiError, AppState, HealthResponse, ModelSummary, ModelsListResponse, ServerDefaults,

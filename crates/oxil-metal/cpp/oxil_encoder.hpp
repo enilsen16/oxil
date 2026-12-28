@@ -71,6 +71,10 @@ class OxilCommandStream {
   // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
   void commit();
 
+  // Commits the active command buffer and signals an externally owned Metal event (e.g. an MLX
+  // `MTLSharedEvent`) so a different GPU queue can order against this stream with zero CPU wait.
+  void commit_with_external_signal(id<MTLEvent> event, std::uint64_t value);
+
   // Commits the active Metal 3 CB asynchronously and signals a GPU-side MTLEvent for cross-CB ordering
   // over untracked MLX buffers (zero CPU-GPU wait bubble).
   void commit_signal_m3();

@@ -482,12 +482,14 @@ fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
     dirs.into_iter()
         .filter_map(|dir| ModelConfig::from_dir(&dir).ok())
         .map(|cfg| {
-            let hybrid_gdn = cfg.is_hybrid_gdn();
-            let (architecture, context_length) = match cfg.architecture {
+            let (architecture, context_length, hybrid_gdn) = match cfg.architecture {
                 ModelArchitecture::Qwen4Moe(q) => {
-                    ("qwen4_moe".to_owned(), q.max_position_embeddings)
+                    ("qwen4_moe".to_owned(), q.max_position_embeddings, true)
                 }
-                ModelArchitecture::Unsupported { model_type } => (model_type, 0),
+                ModelArchitecture::Inkling2Loop(q) => {
+                    ("inkling2_loop".to_owned(), q.max_position_embeddings, false)
+                }
+                ModelArchitecture::Unsupported { model_type } => (model_type, 0, false),
             };
             ModelSummary {
                 id: cfg.model_id,

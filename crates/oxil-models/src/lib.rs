@@ -6,6 +6,7 @@ mod config;
 mod cpu_affine;
 pub mod fitq;
 pub mod gguf;
+pub mod inkling2;
 mod media;
 mod media_audio;
 mod media_video;
@@ -42,10 +43,13 @@ pub use chat_template::{
 };
 pub use cohere_asr::{discover_cohere_asr_dir, is_cohere_asr_dir, transcribe_wav_lazy};
 pub use config::{
-    LayerKind, ModelArchitecture, ModelConfig, QuantizationMap, QuantizationSpec,
-    Qwen4MoeTextConfig, RopeParameters,
+    Inkling2LoopConfig, Inkling2LoopCoreConfig, LayerKind, ModelArchitecture, ModelConfig,
+    QuantizationMap, QuantizationSpec, Qwen4MoeTextConfig, RopeParameters,
 };
 pub use fitq::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
+pub use inkling2::{
+    Inkling2Cache, Inkling2Model, encode_inkling_chat, render_inkling_turn_segments,
+};
 pub use media::{
     ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,
     preprocess_media, smart_resize,
