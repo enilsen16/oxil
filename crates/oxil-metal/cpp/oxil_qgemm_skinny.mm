@@ -583,9 +583,18 @@ bool encode_qgemm_swiglu_auto(
   const bool gs_ok = (gs == 32u || gs == 64u || gs == 128u || gs == 256u);
   if (!gs_ok || (k % 64u) != 0u) return false;
   if (m == 1u) {
-    if (bits == 4u && (k & 255u) == 0u && (wg.offset % 8u) == 0u && (wu.offset % 8u) == 0u &&
-        (x.offset % 8u) == 0u) {
-      encode_q4_m1_swiglu(stream, x, wg, sg, bg, wu, su, bu, y, n, k, gs, dtype_flags);
+    if ((bits == 4u || bits == 8u) && (k & 255u) == 0u && (wg.offset % 8u) == 0u &&
+        (wu.offset % 8u) == 0u && (x.offset % 8u) == 0u) {
+      if (bits == 4u) {
+        encode_q4_m1_swiglu(stream, x, wg, sg, bg, wu, su, bu, y, n, k, gs, dtype_flags);
+      } else {
+        QgemmParams qp{1u, n, k, gs, 8u, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
+        stream.set_pipeline(get_qgemm_pso("oxil_qmv_q8_m1_swiglu", 8u, gs));
+        stream.set_buffer(x, 0); stream.set_buffer(wg, 1); stream.set_buffer(sg, 2); stream.set_buffer(bg, 3);
+        stream.set_buffer(wu, 4); stream.set_buffer(su, 5); stream.set_buffer(bu, 6); stream.set_buffer(y, 7);
+        stream.set_bytes(&qp, sizeof(qp), 8);
+        stream.dispatch(MTLSizeMake(1, (n + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+      }
       return true;
     }
     return false;
@@ -727,6 +736,13 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
     (void)get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs, true);
     (void)get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs, true);
     if (!ctx.caps().has_metal4_nax) warmup_a9_reg_psos(bits, gs);
+  }
+  if (bits == 8u) {
+    for (const char* fn : {"oxil_qmv_q8_m1_32l1r", "oxil_qmv_q8_m1_1rq", "oxil_qmv_q8_m1_swiglu",
+                           "oxil_qgemm_q8_yt_m8_n64", "oxil_qgemm_q8_yt_m16_n64",
+                           "oxil_lm_head_argmax_q8_yt_m8_n64", "oxil_lm_head_argmax_q8_yt_m16_n64"}) {
+      (void)get_qgemm_pso(fn, 8, gs);
+    }
   }
   if (bits == 4u) {
     for (const char* fn : {"oxil_qmv_q4_m1_2rq", "oxil_qmv_q4_m1_32l2r", "oxil_qmv_q4_m1_swiglu",
