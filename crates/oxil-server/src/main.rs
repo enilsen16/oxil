@@ -46,6 +46,12 @@ enum VisionArg {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HyprexArg {
+    Auto,
+    Off,
+}
+
 #[derive(Debug, Parser)]
 #[allow(clippy::struct_excessive_bools)]
 #[command(
@@ -89,6 +95,12 @@ struct Cli {
     /// Vision tower (`~893 MB` BF16 ViT) residency (`auto`/`lazy`: load on first image & evict when idle/tight, `eager`: keep resident, `off`: disable).
     #[arg(long, value_enum, default_value_t = VisionArg::Auto)]
     vision: VisionArg,
+    /// HYPREX SSD-tiered MoE experts (`auto`: enable >92% working set; `off`: RAM only).
+    #[arg(long, value_enum, default_value_t = HyprexArg::Auto)]
+    hyprex: HyprexArg,
+    /// Explicit HYPREX RAM budget cap in GiB (e.g. `18` to keep RAM free; omitted = auto).
+    #[arg(long)]
+    hyprex_budget_gb: Option<f64>,
 
     /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks (defaults to `~/.cache/oxil-hypic`).
     #[arg(long)]
@@ -267,6 +279,16 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     if let Some(secs) = cli.m4_wait_timeout_secs {
         oxil_backend::oxil_metal::set_m4_wait_timeout_secs(secs);
     }
+    let hyprex_off = matches!(cli.hyprex, HyprexArg::Off);
+    let hyprex_budget_bytes = match cli.hyprex_budget_gb {
+        Some(gb) if !gb.is_finite() || gb <= 0.0 || gb > 1024.0 => {
+            return Err("--hyprex-budget-gb must be in (0, 1024]".into());
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(gb) if !hyprex_off => ((gb * 1024.0).round() as u64).saturating_mul(1024 * 1024),
+        _ => 0,
+    };
+    oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_policy(hyprex_off, hyprex_budget_bytes);
 
     let model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();
@@ -435,9 +457,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             }
             ResolvedPleBacking::Mmap => 24 * 1024 * 1024 * 1024,
         };
-        let hyprex_disabled =
-            std::env::var("OXIL_NO_HYPREX").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-        let hyprex_eligible = !hyprex_disabled && !ckpt_is_compact;
+        let hyprex_eligible =
+            !oxil_backend::oxil_metal::ffi_q4_hyprex::hyprex_is_disabled() && !ckpt_is_compact;
         if phys_ram > 0 && phys_ram < min_recommended_ram {
             match resolved_ple {
                 ResolvedPleBacking::Ram => warn!(

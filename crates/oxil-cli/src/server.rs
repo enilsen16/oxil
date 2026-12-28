@@ -43,6 +43,10 @@ pub struct ServerConfig {
     pub chunk_tokens: usize,
     /// `NVMe` SSD cache quota in GiB (default `12`).
     pub ssd_max_gb: u64,
+    /// HYPREX SSD-tiered MoE expert caching policy (`auto` or `off`).
+    pub hyprex: String,
+    /// Optional explicit HYPREX RAM budget cap in GiB (`None` = auto).
+    pub hyprex_budget_gb: Option<f64>,
     /// `NVMe` SSD cache + PID/log directory.
     pub cache_dir: PathBuf,
     /// Optional memory ceiling override in GiB (`None` = auto ~85% unified RAM).
@@ -126,6 +130,14 @@ impl ServerConfig {
             .and_then(|s| s.parse().ok())
             .or(saved.ssd_max_gb)
             .unwrap_or(12);
+        let hyprex = env_str("OXIL_HYPREX")
+            .or_else(|| (parse_env_bool("OXIL_NO_HYPREX") == Some(true)).then(|| "off".to_owned()))
+            .or(saved.hyprex)
+            .map_or_else(|| "auto".to_owned(), |s| s.trim().to_ascii_lowercase());
+        let hyprex_budget_gb = env_str("OXIL_HYPREX_BUDGET_GB")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1024.0)
+            .or(saved.hyprex_budget_gb);
         let cache_dir = env_str("OXIL_SSD_CACHE_DIR")
             .or(saved.ssd_cache_dir)
             .map_or_else(
@@ -163,6 +175,8 @@ impl ServerConfig {
             vision,
             chunk_tokens,
             ssd_max_gb,
+            hyprex,
+            hyprex_budget_gb,
             cache_dir,
             memory_ceiling_gib,
             allow_local_media,
@@ -545,6 +559,15 @@ pub(crate) fn build_server_args(
     }
     if !has_cli_flag(extra_args, "--vision") {
         args.extend(["--vision".to_owned(), cfg.vision.clone()]);
+    }
+    if !has_cli_flag(extra_args, "--hyprex") {
+        args.extend(["--hyprex".to_owned(), cfg.hyprex.clone()]);
+    }
+    if cfg.hyprex != "off"
+        && !has_cli_flag(extra_args, "--hyprex-budget-gb")
+        && let Some(gb) = cfg.hyprex_budget_gb
+    {
+        args.extend(["--hyprex-budget-gb".to_owned(), format!("{gb}")]);
     }
     if !is_m5
         && cfg.no_dflash

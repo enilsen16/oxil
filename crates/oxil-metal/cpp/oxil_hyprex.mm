@@ -24,6 +24,9 @@ namespace oxil::metal {
 
 namespace {
 
+std::atomic<bool> g_hyprex_cli_disabled{false};
+std::atomic<std::uint64_t> g_hyprex_cli_budget_bytes{0ULL};
+
 constexpr std::size_t kIoPage = 16384u;
 constexpr std::size_t kMaxIoWorkers = 8u;         // Step 0A sweet spot: 6.46 GB/s, +0 MB page cache
 constexpr std::size_t kThermalIoWorkers = 4u;     // Fanless / Low-Power guardrail: halves peak SSD heat
@@ -677,6 +680,38 @@ HyprexStatsSnapshot HyprexArena::stats() const noexcept {
       .ssd_read_bytes = ssd_read_bytes_.load(std::memory_order_relaxed),
       .ssd_read_ms = double(ssd_read_us_.load(std::memory_order_relaxed)) / 1000.0,
   };
+}
+
+void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept {
+  g_hyprex_cli_disabled.store(disabled, std::memory_order_relaxed);
+  g_hyprex_cli_budget_bytes.store(disabled ? 0ULL : budget_bytes, std::memory_order_relaxed);
+}
+
+bool oxil_metal_hyprex_is_disabled() noexcept {
+  if (g_hyprex_cli_disabled.load(std::memory_order_relaxed)) return true;
+  const char* v = std::getenv("OXIL_NO_HYPREX");
+  return v && v[0] != '\0' && v[0] != '0';
+}
+
+std::uint64_t hyprex_policy_budget_bytes() noexcept {
+  if (g_hyprex_cli_disabled.load(std::memory_order_relaxed)) return 0ULL;
+  const std::uint64_t cli_b = g_hyprex_cli_budget_bytes.load(std::memory_order_relaxed);
+  if (cli_b > 0ULL) return cli_b;
+  if (const char* mb = std::getenv("OXIL_HYPREX_BUDGET_MB"); mb && mb[0] != '\0') {
+    char* end = nullptr;
+    const double v = std::strtod(mb, &end);
+    if (end != mb && std::isfinite(v) && v > 0.0 && v < 1e7) {
+      return static_cast<std::uint64_t>(v * double(1ULL << 20));
+    }
+  }
+  if (const char* gb = std::getenv("OXIL_HYPREX_BUDGET_GB"); gb && gb[0] != '\0') {
+    char* end = nullptr;
+    const double v = std::strtod(gb, &end);
+    if (end != gb && std::isfinite(v) && v > 0.0 && v < 1e4) {
+      return static_cast<std::uint64_t>(v * double(1ULL << 30));
+    }
+  }
+  return 0ULL;
 }
 
 }  // namespace oxil::metal

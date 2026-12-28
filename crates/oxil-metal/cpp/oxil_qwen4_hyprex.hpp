@@ -26,6 +26,9 @@ struct Qwen4PrefillScratch;
 struct Qwen4Runtime;
 
 // FFI entrypoints invoked from `oxil-metal/src/ffi_q4_hyprex.rs`.
+void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept;
+bool oxil_metal_hyprex_is_disabled() noexcept;
+
 Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
     std::uint32_t total_moe_layers,
     std::uint32_t experts_per_layer,

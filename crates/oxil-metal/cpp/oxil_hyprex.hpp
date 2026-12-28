@@ -60,6 +60,12 @@ HyprexSplitPlan hyprex_plan_asymmetric_split(
     std::uint64_t expert_slot_bytes,
     std::uint64_t total_expert_budget_bytes) noexcept;
 
+// Process-wide HYPREX policy configured from CLI flags (`--hyprex auto|off`, `--hyprex-budget-gb`).
+// Applies uniformly to both Mistral 5 and Qwen 4 engines; env vars remain active when unset.
+void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept;
+bool oxil_metal_hyprex_is_disabled() noexcept;
+std::uint64_t hyprex_policy_budget_bytes() noexcept;
+
 #ifdef __OBJC__
 
 // Format-agnostic GPU-resident expert cache backed by chunked `StorageModeShared` MTLBuffer slabs

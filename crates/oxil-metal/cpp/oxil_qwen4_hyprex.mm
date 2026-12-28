@@ -106,24 +106,6 @@ struct Q4HyprexPrefillParams {
   std::uint32_t M, H, NI, NE, TOPK, has_packed_sg, rt_f16, norm_topk_prob, tile_m, sh_ni, _p0, _p1;
 };
 
-std::uint64_t parse_env_budget_bytes_q4() noexcept {
-  if (const char* mb = std::getenv("OXIL_HYPREX_BUDGET_MB"); mb && mb[0] != '\0') {
-    char* end = nullptr;
-    const double v = std::strtod(mb, &end);
-    if (end != mb && std::isfinite(v) && v > 0.0 && v < 1e7) {
-      return static_cast<std::uint64_t>(v * double(1ULL << 20));
-    }
-  }
-  if (const char* gb = std::getenv("OXIL_HYPREX_BUDGET_GB"); gb && gb[0] != '\0') {
-    char* end = nullptr;
-    const double v = std::strtod(gb, &end);
-    if (end != gb && std::isfinite(v) && v > 0.0 && v < 1e4) {
-      return static_cast<std::uint64_t>(v * double(1ULL << 30));
-    }
-  }
-  return 0ULL;
-}
-
 std::uint64_t parse_env_slab_override_q4() noexcept {
   if (const char* kb = std::getenv("OXIL_HYPREX_SLAB_KB"); kb && kb[0] != '\0') {
     char* end = nullptr;
@@ -150,11 +132,6 @@ bool parse_env_u32_q4(const char* name, std::uint32_t& out) noexcept {
   if (end == v || *end != '\0') return false;
   out = static_cast<std::uint32_t>(val);
   return true;
-}
-
-bool hyprex_disabled_q4() noexcept {
-  const char* v = std::getenv("OXIL_NO_HYPREX");
-  return v && v[0] != '\0' && v[0] != '0';
 }
 
 id<MTLComputePipelineState> get_q4_hyprex_dec_pso(
@@ -225,7 +202,7 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
     std::uint64_t est_dense_bytes,
     bool has_dflash) noexcept {
   Q4HyprexPlanOut out{};
-  if (hyprex_disabled_q4() || total_moe_layers == 0u || experts_per_layer == 0u ||
+  if (oxil_metal_hyprex_is_disabled() || total_moe_layers == 0u || experts_per_layer == 0u ||
       expert_slot_bytes == 0ULL) {
     return out;
   }
@@ -236,7 +213,7 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
   const std::uint64_t dflash_overhead = has_dflash ? (640ULL << 20) : 0ULL;
   const std::uint64_t est_total = est_dense_bytes + est_experts + dflash_overhead + (256ULL << 20);
 
-  const std::uint64_t explicit_budget = parse_env_budget_bytes_q4();
+  const std::uint64_t explicit_budget = hyprex_policy_budget_bytes();
   std::uint32_t explicit_pinned = 0u;
   std::uint32_t explicit_slots = 0u;
   const bool has_explicit_pinned = parse_env_u32_q4("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);

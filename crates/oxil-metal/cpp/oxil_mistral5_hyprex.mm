@@ -21,24 +21,6 @@ inline std::size_t align64_h(std::size_t n) noexcept {
   return (n + 63u) & ~std::size_t(63u);
 }
 
-std::uint64_t parse_env_budget_bytes() noexcept {
-  if (const char* mb = std::getenv("OXIL_HYPREX_BUDGET_MB"); mb && mb[0] != '\0') {
-    char* end = nullptr;
-    const double v = std::strtod(mb, &end);
-    if (end != mb && std::isfinite(v) && v > 0.0 && v < 1e7) {
-      return static_cast<std::uint64_t>(v * double(1ULL << 20));
-    }
-  }
-  if (const char* gb = std::getenv("OXIL_HYPREX_BUDGET_GB"); gb && gb[0] != '\0') {
-    char* end = nullptr;
-    const double v = std::strtod(gb, &end);
-    if (end != gb && std::isfinite(v) && v > 0.0 && v < 1e4) {
-      return static_cast<std::uint64_t>(v * double(1ULL << 30));
-    }
-  }
-  return 0ULL;
-}
-
 std::uint64_t parse_env_slab_override_bytes() noexcept {
   if (const char* kb = std::getenv("OXIL_HYPREX_SLAB_KB"); kb && kb[0] != '\0') {
     char* end = nullptr;
@@ -55,11 +37,6 @@ std::uint64_t parse_env_slab_override_bytes() noexcept {
     }
   }
   return 0ULL;
-}
-
-bool hyprex_env_disabled() noexcept {
-  const char* v = std::getenv("OXIL_NO_HYPREX");
-  return v && v[0] != '\0' && v[0] != '0';
 }
 
 bool parse_env_u32(const char* name, std::uint32_t& out) noexcept {
@@ -169,7 +146,7 @@ std::uint64_t expert_slot_bytes_for_block(
 M5HyprexPlan m5_hyprex_plan_init(
     const Mistral5EngineImpl& eng, const M5EngineInitDesc& init) {
   M5HyprexPlan plan{};
-  if (hyprex_env_disabled()) return plan;
+  if (oxil_metal_hyprex_is_disabled()) return plan;
 
   const bool q_fp8 = init.quantize_trunk_fp8;
   std::uint64_t est_dense = estimate_linear_bytes(init.lm_head, false);
@@ -220,7 +197,7 @@ M5HyprexPlan m5_hyprex_plan_init(
 
   const std::uint64_t ws_hw = OxilContext::instance().caps().recommended_working_set_bytes;
   const std::uint64_t single_budget = static_cast<std::uint64_t>(double(ws_hw) * 0.92);
-  const std::uint64_t explicit_budget = parse_env_budget_bytes();
+  const std::uint64_t explicit_budget = hyprex_policy_budget_bytes();
   std::uint32_t explicit_pinned = 0u;
   std::uint32_t explicit_slots = 0u;
   const bool has_explicit_pinned = parse_env_u32("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);

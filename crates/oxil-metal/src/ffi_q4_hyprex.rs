@@ -89,6 +89,10 @@ pub mod raw_q4_hyprex {
     unsafe extern "C++" {
         include!("oxil_qwen4_hyprex.hpp");
 
+        fn oxil_metal_hyprex_set_policy(disabled: bool, budget_bytes: u64);
+
+        fn oxil_metal_hyprex_is_disabled() -> bool;
+
         fn oxil_metal_q4_hyprex_plan(
             total_moe_layers: u32,
             experts_per_layer: u32,
@@ -109,6 +113,18 @@ pub use raw_q4_hyprex::{
     Q4HyprexExpertSpec, Q4HyprexInitDesc, Q4HyprexLayerSpec, Q4HyprexPlanOut, Q4HyprexStats,
     Q4HyprexSubTensor,
 };
+
+/// Configures process-wide HYPREX policy from CLI flags (`--hyprex auto|off`, `--hyprex-budget-gb`).
+/// Applies uniformly to both Mistral 5 and Qwen 4 engines; `budget_bytes = 0` keeps auto sizing.
+pub fn set_hyprex_policy(disabled: bool, budget_bytes: u64) {
+    raw_q4_hyprex::oxil_metal_hyprex_set_policy(disabled, budget_bytes);
+}
+
+/// Returns `true` when HYPREX SSD tiering is disabled via `--hyprex off` or `OXIL_NO_HYPREX=1`.
+#[must_use]
+pub fn hyprex_is_disabled() -> bool {
+    raw_q4_hyprex::oxil_metal_hyprex_is_disabled()
+}
 
 /// Plans whether Qwen4 MoE experts should stay 100% resident in RAM or activate HYPREX tiering.
 #[must_use]
@@ -158,5 +174,30 @@ impl Drop for Qwen4HyprexHandle {
             raw_q4_hyprex::oxil_metal_q4_hyprex_destroy(self.0);
             self.0 = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyprex_cli_policy_controls_disabled_and_budget_override() {
+        // Explicit `--hyprex off` disables planning even when model exceeds working set.
+        set_hyprex_policy(true, 0);
+        assert!(hyprex_is_disabled());
+        let off_plan = qwen4_hyprex_plan(40, 256, 4 * 1024 * 1024, 10 * 1024 * 1024 * 1024, true);
+        assert!(!off_plan.enabled);
+
+        // Explicit `--hyprex-budget-gb 8` activates HYPREX even on a 64 GB Mac where a 26 GiB
+        // model would otherwise stay full-RAM.
+        set_hyprex_policy(false, 8 * 1024 * 1024 * 1024);
+        let budgeted = qwen4_hyprex_plan(40, 256, 2_560_000, 2 * 1024 * 1024 * 1024, true);
+        assert!(budgeted.enabled);
+        assert!(budgeted.tiered_layers > 0);
+        assert!(budgeted.arena_slots > 0);
+
+        // Restore auto default so subsequent tests in this process see normal env/auto behavior.
+        set_hyprex_policy(false, 0);
     }
 }
