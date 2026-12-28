@@ -5,8 +5,6 @@ pub mod cohere_asr;
 /// Lock-free Metal performance flight recorder and offset-8 parity verification probes.
 pub mod diag;
 mod fail_fast;
-/// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).
-pub mod inkling;
 mod ffi;
 mod ffi_asr;
 mod ffi_gpu;
@@ -18,6 +16,8 @@ pub mod ffi_qwen4_prefill;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
+/// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).
+pub mod inkling;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).

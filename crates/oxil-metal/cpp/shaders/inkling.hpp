@@ -20,6 +20,12 @@ inline ushort ink_bf_st(float v) {
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
 }
+inline void ink_unpack4(uint2 v, float out[4]) {
+  out[0] = ink_bf_ld(ushort(v.x & 0xFFFFu));
+  out[1] = ink_bf_ld(ushort(v.x >> 16u));
+  out[2] = ink_bf_ld(ushort(v.y & 0xFFFFu));
+  out[3] = ink_bf_ld(ushort(v.y >> 16u));
+}
 
 struct InklingPrepParams {
   uint nh;
@@ -43,6 +49,15 @@ struct InklingCopyParams {
   uint d_vecs;
 };
 
+struct InklingBiasParams {
+  uint nh;
+  uint d_rel;
+  uint rel_extent;
+  uint n_dist;
+  float r_clip;
+  float tau;
+};
+
 struct InklingAttnParams {
   uint nh;
   uint nkv;
@@ -53,16 +68,14 @@ struct InklingAttnParams {
   uint splits;
   uint gqa;
   uint sliding;
-  uint pad0;
   float scale;
-  uint pad1;
 };
 
 // Grid: {1, 2*nh + 2*nkv, 1}, TG: {32, 1, 1}. One warp per head group.
 kernel void inkling_prepare(
     const device ushort* q_raw [[buffer(0)]],
     const device ushort* k_raw [[buffer(1)]],
-    const device ushort* v_raw [[buffer(2)]],
+    const device float* v_raw [[buffer(2)]],
     const device ushort* r_raw [[buffer(3)]],
     const device ushort* q_scale [[buffer(4)]],
     const device ushort* r_scale [[buffer(5)]],
@@ -151,7 +164,7 @@ kernel void inkling_prepare(
     for (uint i = 0u; i < 4u; ++i) {
       const uint d = lane + i * 32u;
       if (d < D) {
-        const float v = ink_bf_ld(v_raw[base + d]);
+        const float v = v_raw[base + d];
         vals[i] = v;
         ss = fma(v, v, ss);
       } else {
@@ -187,124 +200,125 @@ kernel void inkling_cache_copy(
   new_v[dst] = old_v[src];
 }
 
-// Grid: {splits, nh, 1}, TG: {32, 1, 1}. One warp per (head, split).
-kernel void inkling_attn_split(
-    const device ushort* q [[buffer(0)]],
-    const device ushort* r [[buffer(1)]],
+// Grid: {nh, ceil(n_dist / 32), 1}, TG: {32, 1, 1}. One warp computes r-ready once for a
+// 32-distance tile and projects BF16 relative bias.
+kernel void inkling_bias(
+    const device ushort* r_raw [[buffer(0)]],
+    const device ushort* r_scale [[buffer(1)]],
     const device ushort* rel_proj [[buffer(2)]],
-    const device ushort* keys [[buffer(3)]],
-    const device ushort* values [[buffer(4)]],
-    device float* partials [[buffer(5)]],
-    constant InklingAttnParams& p [[buffer(6)]],
+    device ushort* bias [[buffer(3)]],
+    constant InklingBiasParams& p [[buffer(4)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]]) {
-  const uint h = tgp.y;
-  const uint split = tgp.x;
+  const uint h = tgp.x;
+  const uint dist = tgp.y * 32u + lane;
+  if (h >= p.nh) return;
+  threadgroup float rready[16];
+  const uint rbase = h * p.d_rel;
+  float rv = 0.0f;
+  if (lane < p.d_rel) rv = ink_bf_ld(r_raw[rbase + lane]) * ink_bf_ld(r_scale[rbase + lane]);
+  const float norm = simd_sum(rv * rv);
+  const float ratio = metal::min(p.r_clip / (metal::sqrt(norm) + 1e-6f), 1.0f);
+  if (lane < p.d_rel) {
+    const float clipped = ink_bf_ld(ink_bf_st(rv * ratio));
+    rready[lane] = ink_bf_ld(ink_bf_st(clipped * p.tau));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (dist >= p.n_dist) return;
+  float acc = 0.0f;
+  for (uint d = 0u; d < p.d_rel; ++d) {
+    acc = fma(rready[d], ink_bf_ld(rel_proj[d * p.rel_extent + dist]), acc);
+  }
+  bias[h * p.rel_extent + dist] = ink_bf_st(acc);
+}
+
+// Grid: {nh, 1, 1}, TG: {1024, 1, 1}. One threadgroup per query head; 32 warps split the
+// sequence and reduce in shared memory with sink + BF16 attention rounding + output gate.
+kernel void inkling_attn_fused_head(
+    const device ushort* q [[buffer(0)]],
+    const device ushort* bias [[buffer(1)]],
+    const device ushort* keys [[buffer(2)]],
+    const device ushort* values [[buffer(3)]],
+    const device ushort* sinks [[buffer(4)]],
+    const device ushort* gate [[buffer(5)]],
+    device ushort* out [[buffer(6)]],
+    constant InklingAttnParams& p [[buffer(7)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  const uint h = tgp.x;
   if (h >= p.nh) return;
   const uint D = p.head_dim;
-  const uint per = (p.s_len + p.splits - 1u) / p.splits;
-  const uint begin = split * per;
-  const uint end = min(p.s_len, begin + per);
-  device float* part = partials + (h * p.splits + split) * 130u;
-  if (begin >= end) {
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint d = lane + i * 32u;
-      if (d < D) part[d] = 0.0f;
-    }
-    if (lane == 0u) {
-      part[128] = -FLT_MAX;
-      part[129] = 0.0f;
-    }
-    return;
-  }
-  const uint kvh = h / p.gqa;
-  const uint qbase = h * D;
+  const uint kvh = h / 3u;
+  const uint lane = tid & 31u;
+  const uint wid = tid >> 5u;
+  threadgroup float warp_m[32];
+  threadgroup float warp_z[32];
+  threadgroup float warp_w[32];
+  threadgroup float warp_acc[32 * 128];
+  threadgroup float denom_sh;
+  const uint chunk = (p.s_len + 31u) / 32u;
+  const uint begin = wid * chunk;
+  const uint end = min(p.s_len, begin + chunk);
+  const uint vecs = D >> 2;
+  const device uint2* q2 = reinterpret_cast<const device uint2*>(q);
+  const device uint2* keys2 = reinterpret_cast<const device uint2*>(keys);
+  const device uint2* vals2 = reinterpret_cast<const device uint2*>(values);
   float qv[4];
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint d = lane + i * 32u;
-    qv[i] = (d < D) ? ink_bf_ld(q[qbase + d]) : 0.0f;
-  }
-  const float rv = (lane < p.d_rel) ? ink_bf_ld(r[h * p.d_rel + lane]) : 0.0f;
-  const device ushort* proj_row =
-      (lane < p.d_rel) ? (rel_proj + size_t(lane) * size_t(p.rel_extent)) : rel_proj;
+  ink_unpack4(q2[h * vecs + lane], qv);
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   float m = -FLT_MAX;
   float z = 0.0f;
-  for (uint j = begin; j < end; ++j) {
-    const size_t kbase = (size_t(kvh) * size_t(p.s_len) + size_t(j)) * size_t(D);
-    float dacc = 0.0f;
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint d = lane + i * 32u;
-      if (d < D) dacc = fma(qv[i], ink_bf_ld(keys[kbase + d]), dacc);
+  if (begin < end) {
+    for (uint j = begin; j < end; ++j) {
+      const size_t kidx = (size_t(kvh) * size_t(p.s_len) + size_t(j)) * size_t(vecs) + lane;
+      float kv[4];
+      ink_unpack4(keys2[kidx], kv);
+      float dacc = 0.0f;
+      for (uint i = 0u; i < 4u; ++i) dacc = fma(qv[i], kv[i], dacc);
+      const uint dist = p.s_len - 1u - j;
+      const float bv = (dist < p.rel_extent) ? ink_bf_ld(bias[h * p.rel_extent + dist]) : 0.0f;
+      const float score = simd_sum(dacc) * p.scale + bv;
+      const float nm = max(m, score);
+      const float os = metal::fast::exp(m - nm);
+      const float w = metal::fast::exp(score - nm);
+      float vv[4];
+      ink_unpack4(vals2[kidx], vv);
+      for (uint i = 0u; i < 4u; ++i) acc[i] = fma(w, vv[i], acc[i] * os);
+      z = z * os + w;
+      m = nm;
     }
-    const float dot = simd_sum(dacc);
-    const uint dist = p.s_len - 1u - j;
-    float bacc = 0.0f;
-    if (lane < p.d_rel && dist < p.rel_extent) {
-      bacc = rv * ink_bf_ld(proj_row[dist]);
-    }
-    const float bias = ink_bf_ld(ink_bf_st(simd_sum(bacc)));
-    const float score = dot * p.scale + bias;
-    const float next_m = max(m, score);
-    const float old_scale = (z == 0.0f) ? 0.0f : metal::exp(m - next_m);
-    const float w = metal::exp(score - next_m);
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint d = lane + i * 32u;
-      if (d < D) {
-        acc[i] = acc[i] * old_scale + w * ink_bf_ld(values[kbase + d]);
-      }
-    }
-    z = z * old_scale + w;
-    m = next_m;
-  }
-  for (uint i = 0u; i < 4u; ++i) {
-    const uint d = lane + i * 32u;
-    if (d < D) part[d] = acc[i];
   }
   if (lane == 0u) {
-    part[128] = m;
-    part[129] = z;
+    warp_m[wid] = m;
+    warp_z[wid] = z;
   }
-}
-
-// Grid: {nh, 1, 1}, TG: {32, 1, 1}. Combines <= 32 splits + sink + output gate.
-kernel void inkling_attn_reduce(
-    const device float* partials [[buffer(0)]],
-    const device ushort* sinks [[buffer(1)]],
-    const device ushort* gate [[buffer(2)]],
-    device ushort* out [[buffer(3)]],
-    constant InklingAttnParams& p [[buffer(4)]],
-    uint h [[threadgroup_position_in_grid.x]],
-    uint lane [[thread_index_in_threadgroup]]) {
-  if (h >= p.nh) return;
-  const uint D = p.head_dim;
-  const uint splits = p.splits;
-  const float m = (lane < splits) ? partials[(h * splits + lane) * 130u + 128u] : -FLT_MAX;
-  const float d = (lane < splits) ? partials[(h * splits + lane) * 130u + 129u] : 0.0f;
-  const float max_m = simd_max(m);
-  const float sink = ink_bf_ld(sinks[h]);
-  const float gmax = max(sink, max_m);
-  const float w = (lane < splits && m != -FLT_MAX) ? metal::exp(m - gmax) : 0.0f;
-  const float sink_w = metal::exp(sink - gmax);
-  const float denom = sink_w + simd_sum(w * d);
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint split = 0u; split < splits; ++split) {
-    const float ws = simd_shuffle(w, ushort(split & 31u));
-    const device float* part = partials + (h * splits + split) * 130u;
-    for (uint i = 0u; i < 4u; ++i) {
-      const uint dim = lane + i * 32u;
-      if (dim < D) acc[i] = fma(ws, part[dim], acc[i]);
-    }
-  }
-  const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-  const uint base = h * D;
   for (uint i = 0u; i < 4u; ++i) {
-    const uint dim = lane + i * 32u;
-    if (dim < D) {
-      const float attention = ink_bf_ld(ink_bf_st(acc[i] * inv));
-      const float g = ink_bf_ld(gate[base + dim]);
-      out[base + dim] = ink_bf_st(attention / (1.0f + metal::exp(-g)));
+    warp_acc[wid * 128u + lane * 4u + i] = acc[i];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (wid == 0u) {
+    const float wm = warp_m[lane];
+    const float wz = warp_z[lane];
+    const float max_m = simd_max(wm);
+    const float sink = ink_bf_ld(sinks[h]);
+    const float gmax = max(sink, max_m);
+    const float wgt = (wm != -FLT_MAX) ? metal::fast::exp(wm - gmax) : 0.0f;
+    const float sink_w = metal::fast::exp(sink - gmax);
+    const float denom = sink_w + simd_sum(wgt * wz);
+    warp_w[lane] = wgt;
+    if (lane == 0u) denom_sh = denom;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 128u) {
+    const uint dim = tid;
+    float a = 0.0f;
+    for (uint w = 0u; w < 32u; ++w) {
+      a = fma(warp_w[w], warp_acc[w * 128u + dim], a);
     }
+    const float inv = (denom_sh > 0.0f) ? (1.0f / denom_sh) : 0.0f;
+    const float attention = ink_bf_ld(ink_bf_st(a * inv));
+    const float g = ink_bf_ld(gate[h * 128u + dim]);
+    out[h * 128u + dim] = ink_bf_st(attention / (1.0f + metal::fast::exp(-g)));
   }
 }
 )";

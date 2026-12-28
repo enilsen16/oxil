@@ -1,15 +1,13 @@
 #include "bridge.hpp"
 #include "oxil_inkling_api.hpp"
 
-#include <mlx/allocator.h>
-#include <mlx/backend/metal/event.h>
-#include <mlx/event.h>
 #include <mlx/stream.h>
 #include <mlx/transforms.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -28,32 +26,6 @@ mx::array take_single(std::unique_ptr<MlxArray> arr) {
 }
 
 constexpr std::size_t kInklingRunnerSlots = 64u;
-
-std::uint64_t raw_ptr(const mx::array& a) {
-  void* p = a.buffer().ptr();
-  if (!p) throw std::runtime_error("inkling runner: null MLX Metal buffer");
-  return reinterpret_cast<std::uint64_t>(p);
-}
-
-std::uint64_t raw_off(const mx::array& a) {
-  return static_cast<std::uint64_t>(a.offset());
-}
-
-std::uint64_t mlx_event_ptr(const mx::Event& ev) {
-  if (!ev.valid()) return 0ULL;
-  auto* impl = &ev.cast<mx::metal::EventImpl>();
-  auto* mtl = impl->mtl_event();
-  return reinterpret_cast<std::uint64_t>(mtl);
-}
-
-mx::array alloc_bf16(const mx::Shape& shape) {
-  std::size_t elems = 1u;
-  for (int d : shape) {
-    if (d < 0) throw std::invalid_argument("inkling runner: negative shape");
-    elems *= static_cast<std::size_t>(d);
-  }
-  return mx::array(mx::allocator::malloc(elems * 2u), shape, mx::bfloat16);
-}
 
 void require_bf16(const mx::array& a, const char* what) {
   if (a.dtype() != mx::bfloat16) {
@@ -121,9 +93,6 @@ std::unique_ptr<InklingDecodeRunner> inkling_runner_new(
   runner->core_start = static_cast<int>(core_start);
   runner->core_end = static_cast<int>(core_end);
   runner->eps = eps;
-  runner->pre_events.resize(kInklingRunnerSlots);
-  runner->post_events.resize(kInklingRunnerSlots);
-  runner->retired.resize(kInklingRunnerSlots);
   return runner;
 }
 
@@ -213,6 +182,16 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
     throw std::invalid_argument("runner final tensors missing");
   }
   mx::array x_cur = inputs.items[0];
+  // Materialize lazy cache inputs once (e.g. immediately after an unevaluated prefill) so the
+  // opaque direct-attention primitive never shares unevaluated prefill graph nodes with the
+  // compiled pre/post traces.
+  {
+    std::vector<mx::array> lazy_cache;
+    for (std::size_t i = 1; i < inputs.items.size(); ++i) {
+      if (!inputs.items[i].is_available()) lazy_cache.push_back(inputs.items[i]);
+    }
+    if (!lazy_cache.empty()) mx::eval(lazy_cache);
+  }
   std::vector<mx::array> conv0;
   std::vector<mx::array> conv1;
   std::vector<mx::array> conv2;
@@ -243,6 +222,12 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
   mx::array bank_partial = inputs.items[0];
   std::vector<mx::array> messages_out;
   float tau = 1.0f;
+  const char* async_env = std::getenv("OXIL_INKLING_ASYNC_EVAL_EVERY");
+  int async_every = 6;
+  if (async_env != nullptr) {
+    async_every = std::max(1, std::atoi(async_env));
+  }
+  const bool phase_schedule = std::getenv("OXIL_INKLING_ASYNC_SCHEDULE") != nullptr;
   if (runner.log_floor > 0 && pos + 1 > runner.log_floor) {
     float ratio = static_cast<float>(pos + 1) / static_cast<float>(runner.log_floor);
     if (ratio < 1.0f) ratio = 1.0f;
@@ -329,7 +314,6 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       const mx::array& rel_proj = *layer.rel_proj;
       require_bf16(q, "q");
       require_bf16(k_new, "k");
-      require_bf16(v_new, "v");
       require_bf16(r_ready, "r");
       require_bf16(gate, "gate");
       require_bf16(sinks, "sinks");
@@ -349,61 +333,19 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
           rel_proj.shape(1) != layer.rel_extent) {
         throw std::runtime_error("inkling direct attention: shape mismatch");
       }
-      if (!runner.sync_stream) runner.sync_stream = mx::new_stream(mx::Device::gpu);
-      mx::async_eval(pre_out);
-      mx::Event pre_ev = q.event();
-      runner.pre_events[slot] = pre_ev;
-      std::uint64_t wait_ptr = 0ULL;
-      std::uint64_t wait_val = 0ULL;
-      if (pre_ev.valid() && !pre_ev.is_signaled()) {
-        wait_ptr = mlx_event_ptr(pre_ev);
-        wait_val = pre_ev.value();
-      }
       mx::array old_k = keys[vi];
       mx::array old_v = values[vi];
       require_bf16(old_k, "old_k");
       require_bf16(old_v, "old_v");
+      if (!old_k.flags().row_contiguous) old_k = mx::contiguous(old_k);
+      if (!old_v.flags().row_contiguous) old_v = mx::contiguous(old_v);
       if (old_k.ndim() != 4 || old_v.ndim() != 4 || old_k.shape(1) != layer.n_kv ||
           old_k.shape(3) != layer.head_dim || old_v.shape() != old_k.shape()) {
         throw std::runtime_error("inkling direct attention: cache shape mismatch");
       }
       const int old_s = old_k.shape(2);
       const int new_s = layer.is_sliding ? std::min(old_s + 1, layer.window) : old_s + 1;
-      mx::array new_k = alloc_bf16(mx::Shape{1, layer.n_kv, new_s, layer.head_dim});
-      mx::array new_v = alloc_bf16(mx::Shape{1, layer.n_kv, new_s, layer.head_dim});
-      mx::array out = alloc_bf16(mx::Shape{1, 1, layer.n_heads * layer.head_dim});
-      mx::Event post_ev(*runner.sync_stream);
-      post_ev.set_value(1ULL);
-      runner.post_events[slot] = post_ev;
       oxil::metal::InklingAttnDesc desc{};
-      desc.q_buf = raw_ptr(q);
-      desc.q_off = raw_off(q);
-      desc.k_buf = raw_ptr(k_new);
-      desc.k_off = raw_off(k_new);
-      desc.v_buf = raw_ptr(v_new);
-      desc.v_off = raw_off(v_new);
-      desc.r_buf = raw_ptr(r_ready);
-      desc.r_off = raw_off(r_ready);
-      desc.gate_buf = raw_ptr(gate);
-      desc.gate_off = raw_off(gate);
-      desc.sinks_buf = raw_ptr(sinks);
-      desc.sinks_off = raw_off(sinks);
-      desc.q_scale_buf = raw_ptr(q_scale);
-      desc.q_scale_off = raw_off(q_scale);
-      desc.r_scale_buf = raw_ptr(r_scale);
-      desc.r_scale_off = raw_off(r_scale);
-      desc.rel_proj_buf = raw_ptr(rel_proj);
-      desc.rel_proj_off = raw_off(rel_proj);
-      desc.old_k_buf = raw_ptr(old_k);
-      desc.old_k_off = raw_off(old_k);
-      desc.old_v_buf = raw_ptr(old_v);
-      desc.old_v_off = raw_off(old_v);
-      desc.new_k_buf = raw_ptr(new_k);
-      desc.new_k_off = raw_off(new_k);
-      desc.new_v_buf = raw_ptr(new_v);
-      desc.new_v_off = raw_off(new_v);
-      desc.out_buf = raw_ptr(out);
-      desc.out_off = raw_off(out);
       desc.n_heads = static_cast<std::uint32_t>(layer.n_heads);
       desc.n_kv = static_cast<std::uint32_t>(layer.n_kv);
       desc.head_dim = static_cast<std::uint32_t>(layer.head_dim);
@@ -418,26 +360,16 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       desc.eps = runner.eps;
       desc.scale = 1.0f / std::sqrt(static_cast<float>(layer.head_dim));
       desc.tau = tau;
-      oxil::metal::oxil_metal_inkling_attn_step(
-          desc,
-          static_cast<std::uint32_t>(slot),
-          wait_ptr,
-          wait_val,
-          mlx_event_ptr(post_ev),
-          1ULL);
-      runner.retired[slot].clear();
-      runner.retired[slot].push_back(q);
-      runner.retired[slot].push_back(k_new);
-      runner.retired[slot].push_back(v_new);
-      runner.retired[slot].push_back(r_ready);
-      runner.retired[slot].push_back(gate);
-      runner.retired[slot].push_back(sinks);
-      runner.retired[slot].push_back(old_k);
-      runner.retired[slot].push_back(old_v);
-      keys[vi] = std::move(new_k);
-      values[vi] = std::move(new_v);
-      out_sdpa = std::move(out);
-      post_ev.wait(mx::default_stream(mx::Device::gpu));
+      std::vector<mx::array> attn_inputs = {
+          q, k_new, v_new, r_ready, gate, sinks, q_scale, r_scale, rel_proj, old_k, old_v};
+      std::vector<mx::array> outs = inkling_direct_attn_primitive(
+          desc, static_cast<std::uint32_t>(slot), attn_inputs);
+      if (outs.size() != 3) {
+        throw std::runtime_error("inkling direct attention: primitive output count mismatch");
+      }
+      keys[vi] = std::move(outs[0]);
+      values[vi] = std::move(outs[1]);
+      out_sdpa = std::move(outs[2]);
     } else {
       const int max_keep = layer.is_sliding ? layer.window : 0;
       MlxArray ok_wrap(keys[vi]);
@@ -487,7 +419,12 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
     x_cur = post_out[0];
     conv2[vi] = post_out[1];
     conv3[vi] = post_out[2];
-    mx::async_eval(x_cur);
+    const bool phase_commit = (vi + 1 == 6 || vi + 1 == 18 || vi + 1 == 30 ||
+                               vi + 1 == 42 || vi + 1 == nvisits);
+    if ((phase_schedule && phase_commit) ||
+        (!phase_schedule && ((vi + 1) % async_every == 0 || vi + 1 == nvisits))) {
+      mx::async_eval(x_cur);
+    }
   }
 
   mx::array normalized = call_attn_res(

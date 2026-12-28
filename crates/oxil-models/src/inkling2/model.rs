@@ -437,6 +437,19 @@ impl Inkling2Model {
         Ok(h_out)
     }
 
+    /// Warms weight pages, prefill kernels, the compiled decode runner, and the lm_head/argmax
+    /// path so the first real request does not pay one-time JIT and mmap-fault latency.
+    pub fn warmup(&self) -> Result<(), ModelError> {
+        let mut cache = self.new_cache()?;
+        let tokens: Vec<u32> = (0..512)
+            .map(|i| if i % 2 == 0 { 199_998 } else { 200_000 })
+            .collect();
+        let hidden = self.forward_hidden_ids(&tokens, &mut cache)?;
+        self.backend.eval(&hidden)?;
+        let _ = self.last_token_logits(&[199_998], &mut cache)?;
+        Ok(())
+    }
+
     /// Runs a text forward pass over `token_ids` (no batch dimension), updating `cache`.
     /// Returns FP32 logits `[1, L, unpadded_vocab_size]`.
     pub fn forward_ids(
@@ -472,18 +485,39 @@ impl Inkling2Model {
     /// Projects BF16 hidden states `[1, L, H]` through the unembedding, softcap, and
     /// unpadded-vocab slice, returning FP32 logits `[1, L, unpadded_vocab_size]`.
     pub fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, ModelError> {
-        let backend = &self.backend;
-        let cfg = &self.config;
         let shape = hidden.shape();
         let [_, length, _] = shape.as_slice() else {
             return Err(ModelError::InvalidShape(format!(
                 "hidden expects [1, L, H], got {shape:?}"
             )));
         };
+        let logits = self.lm_head_raw(hidden, *length)?;
+        self.postprocess_logits(&logits, *length)
+    }
+
+    fn lm_head_raw(&self, hidden: &Tensor, length: usize) -> Result<Tensor, ModelError> {
+        let backend = &self.backend;
+        if length == 1
+            && hidden.shape() == [1, 1, self.config.hidden_size]
+            && self.config.hidden_size.is_multiple_of(256)
+            && self.weights.lm_head.out_rows().is_multiple_of(8)
+            && let Some((weight, scales, biases, 4, 64)) =
+                self.weights.lm_head.as_quantized_affine()
+            && backend.inkling_lmhead_q4_supported()
+        {
+            let vocab = i32::try_from(self.config.output_vocab_size())
+                .map_err(|_| ModelError::InvalidShape("vocab overflow".into()))?;
+            return Ok(backend.inkling_lmhead_q4_direct(hidden, weight, scales, biases, vocab)?);
+        }
+        self.weights.lm_head.forward(backend, hidden)
+    }
+
+    fn postprocess_logits(&self, logits: &Tensor, length: usize) -> Result<Tensor, ModelError> {
+        let backend = &self.backend;
+        let cfg = &self.config;
         let l_i =
-            i32::try_from(*length).map_err(|_| ModelError::InvalidShape("L overflow".into()))?;
-        let logits = self.weights.lm_head.forward(backend, hidden)?;
-        let mut logits = backend.cast_f32(&logits)?;
+            i32::try_from(length).map_err(|_| ModelError::InvalidShape("L overflow".into()))?;
+        let mut logits = backend.cast_f32(logits)?;
         if cfg.final_logit_softcapping > 0.0 {
             let cap = scalar_like(backend, cfg.final_logit_softcapping, &logits)?;
             let scaled = backend.div(&logits, &cap)?;
@@ -561,7 +595,8 @@ impl Inkling2Model {
                     return Ok((normalized, Vec::new()));
                 }
                 Ok(None) => {}
-                Err(_) => {
+                Err(err) => {
+                    eprintln!("inkling runner error: {err:?}");
                     *self.decode_runner.borrow_mut() = None;
                     self.decode_runner_direct.set(false);
                     self.decode_runner_failed.set(true);
@@ -667,6 +702,29 @@ impl Inkling2Model {
     ) -> Result<Tensor, ModelError> {
         let hidden = self.forward_hidden_ids(token_ids, cache)?;
         self.logits_from_last_hidden(&hidden)
+    }
+
+    /// Runs one greedy step through MLX's private affine-Q4 QMV kernel when available.
+    pub fn last_token_argmax_mlx_qmv(
+        &self,
+        token_ids: &[u32],
+        cache: &mut Inkling2Cache,
+    ) -> Result<u32, ModelError> {
+        let hidden = self.forward_hidden_ids(token_ids, cache)?;
+        let length = hidden.shape().get(1).copied().unwrap_or(1);
+        let raw = self.lm_head_raw(&hidden, length)?;
+        // Softcap (tanh) is strictly monotonic, so greedy argmax over raw BF16 logits
+        // restricted to the unpadded vocab matches the post-processed FP32 logits.
+        let vocab = self.config.output_vocab_size();
+        let vocab_i =
+            i32::try_from(vocab).map_err(|_| ModelError::InvalidShape("vocab overflow".into()))?;
+        let idx = if raw.shape().get(2).copied() == Some(vocab) {
+            self.backend.argmax_last_token(&raw)?
+        } else {
+            let sliced = self.backend.slice(&raw, &[0, 0, 0], &[1, 1, vocab_i])?;
+            self.backend.argmax_last_token(&sliced)?
+        };
+        u32::try_from(idx).map_err(|_| ModelError::InvalidShape("argmax overflow".into()))
     }
 
     /// Convenience helper returning the final-position logits `[vocab]` FP32.

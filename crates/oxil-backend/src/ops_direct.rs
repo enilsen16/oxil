@@ -355,6 +355,33 @@ impl MlxBackend {
             bits,
         )?))
     }
+
+    /// Returns whether MLX's private-metallib Q4 affine GEMV kernel is available.
+    #[must_use]
+    pub fn inkling_lmhead_q4_supported(&self) -> bool {
+        crate::ffi::raw::inkling_lmhead_q4_supported()
+    }
+
+    /// Projects `[1, 1, K]` BF16 hidden states through a Q4 affine gs=64 lm_head using
+    /// MLX's private-metallib `affine_qmv` kernel via the external Metal encoder path.
+    pub fn inkling_lmhead_q4_direct(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        n_valid: i32,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi::raw::op_inkling_lmhead_q4_direct(
+                &x.inner,
+                &w.inner,
+                &scales.inner,
+                &biases.inner,
+                n_valid,
+            )?,
+        ))
+    }
 }
 
 #[cfg(test)]

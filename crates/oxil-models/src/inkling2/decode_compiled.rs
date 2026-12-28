@@ -264,6 +264,7 @@ fn decode_pre_compute(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_post_compute(
     backend: &MlxBackend,
     cfg: &Inkling2LoopConfig,
@@ -466,9 +467,7 @@ impl Inkling2Model {
         Ok(compiled.call(inputs)?)
     }
 
-    fn build_decode_runner(
-        &self,
-    ) -> Result<Option<(DecodeRunner, Vec<usize>, bool)>, ModelError> {
+    fn build_decode_runner(&self) -> Result<Option<(DecodeRunner, Vec<usize>, bool)>, ModelError> {
         let cfg = &self.config;
         let schedule = cfg.layer_schedule();
         let core_start = cfg
@@ -484,7 +483,7 @@ impl Inkling2Model {
                     && a.d_rel == 16
                     && a.n_heads > 0
                     && a.n_kv > 0
-                    && a.n_heads % a.n_kv == 0
+                    && a.n_heads == 3 * a.n_kv
                     && a.n_heads <= 32
                     && a.rel_extent <= 1024
                     && (!a.is_sliding || a.window <= 1024)
@@ -761,7 +760,8 @@ impl Inkling2Model {
         }
         post_inputs.push(&cache.conv[2]);
         post_inputs.push(&cache.conv[3]);
-        let post = self.run_compiled_post(layer, &post_inputs, nblocks_post, has_messages, false)?;
+        let post =
+            self.run_compiled_post(layer, &post_inputs, nblocks_post, has_messages, false)?;
         if post.len() != 3 {
             return Err(ModelError::InvalidShape(format!(
                 "compiled post returned {} outputs",

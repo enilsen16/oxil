@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=cpp/ops_inkling_kernels.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_compile.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_inkling_runner.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_primitive.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_inkling_decode.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_inkling_attn.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_inkling_experts.cpp");
@@ -124,6 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file("cpp/ops_inkling_decode.cpp")
         .file("cpp/ops_compile.cpp")
         .file("cpp/ops_inkling_runner.cpp")
+        .file("cpp/ops_inkling_primitive.cpp")
         .file("cpp/ops_inkling_attn.cpp")
         .file("cpp/ops_inkling_experts.cpp")
         .file("cpp/ops_hypic.cpp")

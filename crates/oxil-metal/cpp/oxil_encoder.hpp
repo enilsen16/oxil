@@ -1,6 +1,7 @@
 #pragma once
 
 #include "oxil_context.hpp"
+#include "oxil_external_encoder.hpp"
 #include "oxil_types.hpp"
 
 #include <cstddef>
@@ -33,6 +34,12 @@ class OxilCommandStream {
   // Begins a new command buffer + concurrent compute encoder (`retained=true` retains bound buffers for async CBs;
   // optional `wait_ev`/`wait_val` inserts a GPU-side Metal 3 MTLEvent wait for untracked MLX buffers).
   void begin(bool retained = false, id<MTLEvent> wait_ev = nil, std::uint64_t wait_val = 0);
+  // Begins a Metal 3 compute encoder inside an externally owned MTLCommandBuffer (e.g. MLX's
+  // current command buffer) so direct dispatches share the MLX encoder timeline with zero events.
+  // Redirects all subsequent set_pipeline/set_buffer/set_bytes/dispatch/barrier calls into an
+  // externally owned compute encoder (e.g. MLX's active encoder) without creating a Metal encoder.
+  void begin_external(const OxilExternalEncoder& ext);
+  void end_external();
 #if OXIL_HAS_METAL32_SDK
   // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
@@ -73,7 +80,6 @@ class OxilCommandStream {
 
   // Commits the active command buffer and signals an externally owned Metal event (e.g. an MLX
   // `MTLSharedEvent`) so a different GPU queue can order against this stream with zero CPU wait.
-  void commit_with_external_signal(id<MTLEvent> event, std::uint64_t value);
 
   // Commits the active Metal 3 CB asynchronously and signals a GPU-side MTLEvent for cross-CB ordering
   // over untracked MLX buffers (zero CPU-GPU wait bubble).
@@ -116,6 +122,8 @@ class OxilCommandStream {
 
   bool use_m4_ = false;
   bool attach_weights_ = true;
+  bool external_ = false;
+  OxilExternalEncoder ext_{};
   bool cb_open_ = false;
   bool committed_pending_ = false;
   id<MTLCommandBuffer> cb_m3_ = nil;

@@ -5,10 +5,9 @@
 )]
 //! Inkling 2 attention: short convolutions, clipping, relative mask, sinks, GQA SDPA.
 
-use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape};
-
 use crate::ModelError;
 use crate::config::Inkling2LoopConfig;
+use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape};
 
 use super::cache::Inkling2VisitCache;
 use super::weights::{Inkling2AttentionWeights, dynamic_conv, l2_clip, short_conv};
@@ -283,7 +282,15 @@ pub fn attention_prepare_decode(
     f32_ref: &Tensor,
 ) -> Result<DecodeAttentionPrepared, ModelError> {
     let raw = attention_prepare_decode_raw(
-        backend, cfg, attn, xq, key_input, value_input, conv_k, conv_v, f32_ref,
+        backend,
+        cfg,
+        attn,
+        xq,
+        key_input,
+        value_input,
+        conv_k,
+        conv_v,
+        f32_ref,
     )?;
     let nh_i = i32::try_from(attn.n_heads)
         .map_err(|_| ModelError::InvalidShape("heads overflow".into()))?;
@@ -311,7 +318,12 @@ pub fn attention_prepare_decode(
             xq,
         )?
     } else {
-        let q_clip = l2_clip(backend, &raw.q, Some(&attn.q_scale), cfg.qk_l2_clip_threshold)?;
+        let q_clip = l2_clip(
+            backend,
+            &raw.q,
+            Some(&attn.q_scale),
+            cfg.qk_l2_clip_threshold,
+        )?;
         let k_clip = l2_clip(backend, &raw.k, None, cfg.qk_l2_clip_threshold)?;
         let v_norm = raw.v;
         let r_clip = l2_clip(

@@ -140,6 +140,7 @@ fn worker_main(
     let init = (|| -> Result<(Inkling2Model, Qwen4Tokenizer, InklingWorkerInfo), EngineError> {
         let backend = MlxBackend::new()?;
         let model = Inkling2Model::load(model_dir)?;
+        model.warmup()?;
         let tokenizer = Qwen4Tokenizer::load(model_dir)?;
         let eos_ids = read_eos_ids(model_dir, &tokenizer);
         let model_id = model_dir

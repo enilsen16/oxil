@@ -451,6 +451,14 @@ pub(crate) mod raw {
         fn op_gdn_chunk_gamma(g: &MlxArray) -> Result<Vec<f32>>;
         fn op_gdn_gamma_tensor(g: &MlxArray) -> Result<UniquePtr<MlxArray>>;
         fn op_cast_bf16(x: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn inkling_lmhead_q4_supported() -> bool;
+        fn op_inkling_lmhead_q4_direct(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            n_valid: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
         fn mlx_list_new() -> UniquePtr<MlxArrayList>;
         fn mlx_list_push(list: Pin<&mut MlxArrayList>, arr: &MlxArray);
         fn mlx_list_len(list: &MlxArrayList) -> usize;

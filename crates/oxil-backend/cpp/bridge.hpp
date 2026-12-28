@@ -9,8 +9,11 @@
 #include <unordered_map>
 
 #include "mlx/mlx.h"
-#include "mlx/event.h"
 #include "rust/cxx.h"
+
+namespace oxil::metal {
+struct InklingAttnDesc;
+}
 
 namespace oxil::bridge {
 
@@ -84,10 +87,6 @@ struct InklingDecodeRunner {
   std::vector<InklingDecodeVisit> visits;
   std::optional<mlx::core::array> final_query;
   std::optional<mlx::core::array> final_norm;
-  std::optional<mlx::core::Stream> sync_stream;
-  std::vector<mlx::core::Event> pre_events;
-  std::vector<mlx::core::Event> post_events;
-  std::vector<std::vector<mlx::core::array>> retired;
 };
 
 // Runtime & memory
@@ -541,6 +540,18 @@ void inkling_runner_set_final(
     InklingDecodeRunner& runner,
     const MlxArray& query,
     const MlxArray& norm);
+
+bool inkling_lmhead_q4_supported();
+std::unique_ptr<MlxArray> op_inkling_lmhead_q4_direct(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    std::int32_t n_valid);
+std::vector<mlx::core::array> inkling_direct_attn_primitive(
+    const oxil::metal::InklingAttnDesc& desc,
+    std::uint32_t slot,
+    const std::vector<mlx::core::array>& inputs);
 std::unique_ptr<MlxArrayList> inkling_runner_call(
     InklingDecodeRunner& runner,
     const MlxArrayList& inputs,

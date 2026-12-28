@@ -21,7 +21,7 @@ constexpr std::uint32_t kInklingSlots = 64u;
 constexpr std::uint64_t kSlotWorkspace = 512ULL * 1024ULL;
 constexpr std::uint64_t kQScratchOff = 0ULL;
 constexpr std::uint64_t kRScratchOff = 8192ULL;
-constexpr std::uint64_t kPartialsOff = 16384ULL;
+constexpr std::uint64_t kBiasScratchOff = 16384ULL;
 
 std::atomic<std::uint64_t> g_inkling_direct_steps{0};
 
@@ -47,6 +47,15 @@ struct InklingCopyParams {
   std::uint32_t d_vecs;
 };
 
+struct InklingBiasParams {
+  std::uint32_t nh;
+  std::uint32_t d_rel;
+  std::uint32_t rel_extent;
+  std::uint32_t n_dist;
+  float r_clip;
+  float tau;
+};
+
 struct InklingAttnParams {
   std::uint32_t nh;
   std::uint32_t nkv;
@@ -57,9 +66,7 @@ struct InklingAttnParams {
   std::uint32_t splits;
   std::uint32_t gqa;
   std::uint32_t sliding;
-  std::uint32_t pad0;
   float scale;
-  std::uint32_t pad1;
 };
 
 struct InklingDirectEngine {
@@ -96,13 +103,8 @@ InklingDirectEngine& direct_engine() {
   return *engine;
 }
 
-id<MTLEvent> event_from_u64(std::uint64_t ptr) noexcept {
-  if (ptr == 0ULL) return nil;
-  return (__bridge id<MTLEvent>)reinterpret_cast<void*>(ptr);
-}
-
 std::uint32_t split_count(std::uint32_t s_len) noexcept {
-  const std::uint32_t s = std::max(1u, (s_len + 127u) / 128u);
+  const std::uint32_t s = std::max(1u, (s_len + 15u) / 16u);
   return std::min(32u, s);
 }
 
@@ -116,26 +118,88 @@ bool oxil_metal_inkling_direct_enabled() {
     if (std::strcmp(yes, "1") == 0 || std::strcmp(yes, "true") == 0) return true;
     if (std::strcmp(yes, "0") == 0 || std::strcmp(yes, "false") == 0) return false;
   }
-  // Opt-in until the direct slice is parity-verified; MLX remains the default path.
-  return false;
+  auto& ctx = OxilContext::instance();
+  const auto& caps = ctx.caps();
+  return ctx.device() != nil && caps.apple_family >= 7u && caps.apple_family <= 8u;
 }
+
 
 std::uint64_t oxil_metal_inkling_direct_steps() {
   return g_inkling_direct_steps.load(std::memory_order_relaxed);
 }
 
-void oxil_metal_inkling_attn_step(
+
+void oxil_metal_inkling_lmhead_q4_external(
+    const InklingLmHeadQ4Desc& d,
+    const OxilExternalEncoder& ext,
+    std::uint64_t pipeline_ptr) {
+  if (d.n == 0u || d.k == 0u || d.bits != 4u || d.group_size != 64u || d.k % 256u != 0u) {
+    throw std::invalid_argument("oxil-metal inkling: unsupported lm_head q4 geometry");
+  }
+  if (d.w_buf == 0ULL || d.s_buf == 0ULL || d.b_buf == 0ULL || d.x_buf == 0ULL ||
+      d.y_buf == 0ULL || pipeline_ptr == 0ULL) {
+    throw std::invalid_argument("oxil-metal inkling: null lm_head q4 binding");
+  }
+  auto& eng = direct_engine();
+  auto& stream = eng.stream(kInklingSlots - 1u);
+  id<MTLComputePipelineState> pso =
+      (__bridge id<MTLComputePipelineState>)reinterpret_cast<void*>(pipeline_ptr);
+  const BufRef w{d.w_buf, d.w_off, 0};
+  const BufRef s{d.s_buf, d.s_off, 0};
+  const BufRef b{d.b_buf, d.b_off, 0};
+  const BufRef x{d.x_buf, d.x_off, 0};
+  const BufRef y{d.y_buf, d.y_off, 0};
+  const int32_t in_vec_size = static_cast<int32_t>(d.k);
+  const int32_t out_vec_size = static_cast<int32_t>(d.n);
+  const int32_t x_batch_ndims = 0;
+  int32_t x_shape[3] = {1, 1, static_cast<int32_t>(d.k)};
+  int64_t x_strides[3] = {static_cast<int64_t>(d.k), static_cast<int64_t>(d.k), 1};
+  const int32_t w_batch_ndims = 0;
+  int32_t w_shape[2] = {static_cast<int32_t>(d.n), static_cast<int32_t>(d.k)};
+  int64_t w_strides[2] = {static_cast<int64_t>(d.k), 1};
+  const int64_t gs = static_cast<int64_t>(d.k / d.group_size);
+  int64_t s_strides[2] = {gs, 1};
+  int64_t b_strides[2] = {gs, 1};
+  stream.begin_external(ext);
+  struct Guard {
+    OxilCommandStream* s;
+    bool armed = true;
+    ~Guard() {
+      if (armed && s) s->abort();
+    }
+  } guard{&stream};
+  stream.set_pipeline(pso);
+  stream.set_buffer(w, 0);
+  stream.set_buffer(s, 1);
+  stream.set_buffer(b, 2);
+  stream.set_buffer(x, 3);
+  stream.set_buffer(y, 4);
+  stream.set_bytes(&in_vec_size, sizeof(in_vec_size), 5);
+  stream.set_bytes(&out_vec_size, sizeof(out_vec_size), 6);
+  stream.set_bytes(&x_batch_ndims, sizeof(x_batch_ndims), 7);
+  stream.set_bytes(x_shape, sizeof(x_shape), 8);
+  stream.set_bytes(x_strides, sizeof(x_strides), 9);
+  stream.set_bytes(&w_batch_ndims, sizeof(w_batch_ndims), 10);
+  stream.set_bytes(w_shape, sizeof(w_shape), 11);
+  stream.set_bytes(w_strides, sizeof(w_strides), 12);
+  stream.set_bytes(s_strides, sizeof(s_strides), 13);
+  stream.set_bytes(b_strides, sizeof(b_strides), 14);
+  stream.dispatch(
+      MTLSizeMake(1, static_cast<NSUInteger>((d.n + 7u) / 8u), 1),
+      MTLSizeMake(64, 1, 1));
+  stream.end_external();
+  guard.armed = false;
+}
+
+void oxil_metal_inkling_attn_step_external(
     const InklingAttnDesc& d,
     std::uint32_t slot,
-    std::uint64_t wait_event_ptr,
-    std::uint64_t wait_val,
-    std::uint64_t signal_event_ptr,
-    std::uint64_t signal_val) {
+    const OxilExternalEncoder& ext) {
   if (slot >= kInklingSlots) {
     throw std::invalid_argument("oxil-metal inkling: slot out of range");
   }
-  if (d.head_dim != 128u || d.d_rel != 16u || d.n_heads == 0u || d.n_kv == 0u ||
-      d.n_heads % d.n_kv != 0u || d.n_heads > 32u || d.new_s == 0u || d.old_s == 0u ||
+  if (d.head_dim != 128u || d.d_rel != 16u || d.n_heads != 3u * d.n_kv || d.n_kv == 0u ||
+      d.n_heads > 32u || d.new_s == 0u || d.old_s == 0u ||
       d.new_s > d.old_s + 1u) {
     throw std::invalid_argument("oxil-metal inkling: unsupported attention geometry");
   }
@@ -164,11 +228,11 @@ void oxil_metal_inkling_attn_step(
       "oxil_inkling_prepare_v1", kInklingDirectAttnSource, "inkling_prepare", 31u);
   id<MTLComputePipelineState> pso_copy = ctx.get_pipeline(
       "oxil_inkling_cache_copy_v1", kInklingDirectAttnSource, "inkling_cache_copy", 31u);
-  id<MTLComputePipelineState> pso_split = ctx.get_pipeline(
-      "oxil_inkling_attn_split_v1", kInklingDirectAttnSource, "inkling_attn_split", 31u);
-  id<MTLComputePipelineState> pso_reduce = ctx.get_pipeline(
-      "oxil_inkling_attn_reduce_v1", kInklingDirectAttnSource, "inkling_attn_reduce", 31u);
-  if (!pso_prep || !pso_copy || !pso_split || !pso_reduce) {
+  id<MTLComputePipelineState> pso_bias = ctx.get_pipeline(
+      "oxil_inkling_bias_v4", kInklingDirectAttnSource, "inkling_bias", 31u);
+  id<MTLComputePipelineState> pso_fused = ctx.get_pipeline(
+      "oxil_inkling_attn_fused_head_vec_v1", kInklingDirectAttnSource, "inkling_attn_fused_head", 31u);
+  if (!pso_prep || !pso_copy || !pso_bias || !pso_fused) {
     throw std::runtime_error("oxil-metal inkling: pipeline creation failed");
   }
 
@@ -183,9 +247,9 @@ void oxil_metal_inkling_attn_step(
       slot, kQScratchOff, static_cast<std::uint64_t>(d.n_heads) * d.head_dim * 2ULL);
   const BufRef r_scratch = eng.workspace(
       slot, kRScratchOff, static_cast<std::uint64_t>(d.n_heads) * d.d_rel * 2ULL);
-  const std::uint64_t partials_bytes =
-      static_cast<std::uint64_t>(d.n_heads) * splits * 130ULL * 4ULL;
-  const BufRef partials = eng.workspace(slot, kPartialsOff, partials_bytes);
+  const std::uint64_t bias_bytes =
+      static_cast<std::uint64_t>(d.n_heads) * d.rel_extent * 2ULL;
+  const BufRef bias_tbl = eng.workspace(slot, kBiasScratchOff, bias_bytes);
 
   const BufRef q_raw{d.q_buf, d.q_off, 0};
   const BufRef k_raw{d.k_buf, d.k_off, 0};
@@ -202,9 +266,7 @@ void oxil_metal_inkling_attn_step(
   const BufRef new_v{d.new_v_buf, d.new_v_off, 0};
   const BufRef out{d.out_buf, d.out_off, 0};
 
-  id<MTLEvent> wait_ev = event_from_u64(wait_event_ptr);
-  id<MTLEvent> signal_ev = event_from_u64(signal_event_ptr);
-  stream.begin(false, wait_ev, wait_ev ? wait_val : 0ULL);
+  stream.begin_external(ext);
 
   InklingPrepParams pp{};
   pp.nh = d.n_heads;
@@ -233,7 +295,8 @@ void oxil_metal_inkling_attn_step(
       MTLSizeMake(1, static_cast<NSUInteger>(2u * d.n_heads + 2u * d.n_kv), 1),
       MTLSizeMake(32, 1, 1));
 
-  if (copy_old > 0u) {
+  if (copy_old > 0u &&
+      (d.old_k_buf != d.new_k_buf || d.old_v_buf != d.new_v_buf)) {
     InklingCopyParams cp{};
     cp.nkv = d.n_kv;
     cp.old_s = d.old_s;
@@ -252,6 +315,24 @@ void oxil_metal_inkling_attn_step(
     stream.set_bytes(&cp, sizeof(cp), 4);
     stream.dispatch(MTLSizeMake(grid, 1, 1), MTLSizeMake(256, 1, 1));
   }
+  const std::uint32_t n_dist = std::min(d.new_s, d.rel_extent);
+  InklingBiasParams bp{};
+  bp.nh = d.n_heads;
+  bp.d_rel = d.d_rel;
+  bp.rel_extent = d.rel_extent;
+  bp.n_dist = n_dist;
+  bp.r_clip = d.r_clip;
+  bp.tau = d.tau;
+  stream.set_pipeline(pso_bias);
+  stream.set_buffer(r_raw, 0);
+  stream.set_buffer(r_scale, 1);
+  stream.set_buffer(rel_proj, 2);
+  stream.set_buffer(bias_tbl, 3);
+  stream.set_bytes(&bp, sizeof(bp), 4);
+  const std::uint32_t bias_chunks = (n_dist + 31u) / 32u;
+  stream.dispatch(
+      MTLSizeMake(static_cast<NSUInteger>(d.n_heads), static_cast<NSUInteger>(bias_chunks), 1),
+      MTLSizeMake(32, 1, 1));
   stream.barrier();
 
   InklingAttnParams ap{};
@@ -265,35 +346,19 @@ void oxil_metal_inkling_attn_step(
   ap.gqa = d.n_heads / d.n_kv;
   ap.sliding = d.sliding;
   ap.scale = d.scale;
-
-  stream.set_pipeline(pso_split);
+  stream.set_pipeline(pso_fused);
   stream.set_buffer(q_scratch, 0);
-  stream.set_buffer(r_scratch, 1);
-  stream.set_buffer(rel_proj, 2);
-  stream.set_buffer(new_k, 3);
-  stream.set_buffer(new_v, 4);
-  stream.set_buffer(partials, 5);
-  stream.set_bytes(&ap, sizeof(ap), 6);
-  stream.dispatch(
-      MTLSizeMake(splits, static_cast<NSUInteger>(d.n_heads), 1),
-      MTLSizeMake(32, 1, 1));
-  stream.barrier();
-
-  stream.set_pipeline(pso_reduce);
-  stream.set_buffer(partials, 0);
-  stream.set_buffer(sinks, 1);
-  stream.set_buffer(gate, 2);
-  stream.set_buffer(out, 3);
-  stream.set_bytes(&ap, sizeof(ap), 4);
+  stream.set_buffer(bias_tbl, 1);
+  stream.set_buffer(new_k, 2);
+  stream.set_buffer(new_v, 3);
+  stream.set_buffer(sinks, 4);
+  stream.set_buffer(gate, 5);
+  stream.set_buffer(out, 6);
+  stream.set_bytes(&ap, sizeof(ap), 7);
   stream.dispatch(
       MTLSizeMake(static_cast<NSUInteger>(d.n_heads), 1, 1),
-      MTLSizeMake(32, 1, 1));
-
-  if (signal_ev) {
-    stream.commit_with_external_signal(signal_ev, signal_val);
-  } else {
-    stream.commit();
-  }
+      MTLSizeMake(1024, 1, 1));
+  stream.end_external();
   guard.armed = false;
   g_inkling_direct_steps.fetch_add(1ULL, std::memory_order_relaxed);
 }
