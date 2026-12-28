@@ -48,6 +48,7 @@ inline std::size_t align_page(std::size_t n) {
 Mistral5EngineImpl::~Mistral5EngineImpl() {
   @autoreleasepool {
     const bool poisoned = OxilContext::instance().m4_poisoned();
+    hyprex_aux_stream.reset();
     stream.reset();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
@@ -496,6 +497,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->stream = std::make_unique<OxilCommandStream>(
         prefer_m4, /*attach_weights=*/false, /*allow_nax_mode=*/1);
     eng->use_metal4 = eng->stream->using_metal4();
+    if (eng->hyprex && eng->use_metal4) {
+      eng->hyprex_aux_stream = std::make_unique<OxilCommandStream>(
+          true, /*attach_weights=*/false, /*allow_nax_mode=*/1);
+    }
 
     // Build lossless Q3 full-vocab `lm_head` draft shadow (~336 MiB, ~4 ms on GPU at boot)
     // attached ONLY to `mtp_res_set` -> cuts 3x MTP draft lm_head traffic 2.5x with 0 drop in `al`,

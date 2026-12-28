@@ -9,12 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dispatch/dispatch.h>
-#include <exception>
-#include <fcntl.h>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace oxil::metal {
@@ -98,7 +94,12 @@ std::uint64_t estimate_linear_bytes(const M5LinearDesc& d, bool quant_fp8) noexc
 }
 
 bool hyprex_expert_format_supported(std::uint8_t fmt) noexcept {
-  return fmt == 0u || fmt == 1u || fmt == kM5ExpertGgml;
+  return fmt == 0u || fmt == 1u || fmt == 2u || fmt == kM5ExpertAffine || fmt == kM5ExpertGgml;
+}
+
+inline std::size_t fitq_tile_words_hx(std::uint32_t code) noexcept {
+  static constexpr std::size_t kWords[8] = {16u, 20u, 24u, 28u, 32u, 40u, 48u, 12u};
+  return (code < 8u) ? kWords[code] : 0u;
 }
 
 std::uint64_t expert_slot_bytes_for_block(
@@ -119,6 +120,40 @@ std::uint64_t expert_slot_bytes_for_block(
     const std::size_t w2sb = lat * (inter / 64u) * 2u;
     return align64_h(w1q) + 2u * align64_h(w1sb) + align64_h(w2q) + 2u * align64_h(w2sb);
   }
+  if (bd.expert_format == 2u) {
+    if (bd.fitq_experts.empty() || (lat % 128u) != 0u || (inter % 128u) != 0u) return 0ULL;
+    const std::size_t w1_tiles = (inter / 16u) * (lat / 16u);
+    const std::size_t w2_tiles = (lat / 16u) * (inter / 16u);
+    const std::size_t r1 = align64_h(inter * 4u);
+    const std::size_t i1 = align64_h((lat / 32u) * 4u);
+    const std::size_t o1 = align64_h((inter / 32u) * 4u);
+    const std::size_t r2 = align64_h(lat * 4u);
+    const std::size_t i2 = align64_h((inter / 32u) * 4u);
+    const std::size_t o2 = align64_h((lat / 32u) * 4u);
+    std::uint64_t max_b = 0ULL;
+    for (const auto& ex : bd.fitq_experts) {
+      const std::size_t tw1 = fitq_tile_words_hx(ex.w1_code);
+      const std::size_t tw2 = fitq_tile_words_hx(ex.w2_code);
+      if (tw1 == 0u || tw2 == 0u) return 0ULL;
+      const std::uint64_t sb =
+          align64_h(w1_tiles * tw1 * 4u) + r1 + i1 + o1 +
+          align64_h(w2_tiles * tw2 * 4u) + r2 + i2 + o2;
+      max_b = std::max(max_b, sb);
+    }
+    return max_b;
+  }
+  if (bd.expert_format == kM5ExpertAffine) {
+    const std::uint32_t m1 = bd.expert_meta & 0xFFFFu;
+    const std::uint32_t m2 = bd.expert_meta >> 16u;
+    const std::uint32_t b1 = m1 & 15u, g1 = (m1 >> 4u) & 15u;
+    const std::uint32_t b2 = m2 & 15u, g2 = (m2 >> 4u) & 15u;
+    if (b1 == 0u || b2 == 0u || g1 > 8u || g2 > 8u) return 0ULL;
+    const std::size_t w1 = inter * (lat * b1 / 8u);
+    const std::size_t sb1 = inter * (lat >> g1) * 2u;
+    const std::size_t w2 = lat * (inter * b2 / 8u);
+    const std::size_t sb2 = lat * (inter >> g2) * 2u;
+    return align64_h(w1) + 2u * align64_h(sb1) + align64_h(w2) + 2u * align64_h(sb2);
+  }
   if (bd.expert_format == kM5ExpertGgml) {
     const std::uint32_t t1 = bd.expert_meta & 0xFFFFu;
     const std::uint32_t t2 = bd.expert_meta >> 16u;
@@ -127,86 +162,6 @@ std::uint64_t expert_slot_bytes_for_block(
     return align64_h(inter * rb1) + align64_h(lat * rb2);
   }
   return 0ULL;
-}
-
-inline BufRef mk_hx_buf(id<MTLBuffer> b, std::size_t off = 0u) noexcept {
-  return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
-}
-
-inline BufRef mk_hx_ref(const M5BufRef& r) noexcept {
-  return mk_hx_buf(r.buf, r.off);
-}
-
-struct M5HxRouterParamsHost {
-  std::uint32_t T, num_experts, top_k, bias_on_score;
-  float routed_scale, pad0;
-};
-
-struct M5HxWideFusedParamsHost {
-  std::uint32_t T, D, num_streams, has_extra, has_read2, pad0;
-  float max_forget, eps;
-};
-
-void fill_hyprex_expert_ptrs(
-    const Mistral5EngineImpl& eng,
-    const M5GpuBlock& b,
-    std::uint32_t tli,
-    const std::uint32_t* uniq,
-    std::size_t u_cnt,
-    const std::uint64_t* gpu_addrs) {
-  if (b.expert_format == 0u) {
-    struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-    auto* eptrs = static_cast<GpuMxfp4*>(b.expert_ptrs_buf.contents);
-    for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-      const std::uint32_t eid = uniq[ui];
-      const auto& sp = eng.hyprex->spec(tli, eid);
-      const std::uint64_t base = gpu_addrs[ui];
-      eptrs[eid] = GpuMxfp4{
-          base + sp.subs[0].dst_off, base + sp.subs[1].dst_off,
-          base + sp.subs[2].dst_off, base + sp.subs[3].dst_off,
-      };
-    }
-  } else if (b.expert_format == kM5ExpertGgml) {
-    struct GpuGgmlExpert { std::uint64_t w1, w2; std::uint32_t t1, t2; };
-    auto* eptrs = static_cast<GpuGgmlExpert*>(b.expert_ptrs_buf.contents);
-    for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-      const std::uint32_t eid = uniq[ui];
-      const auto& sp = eng.hyprex->spec(tli, eid);
-      const std::uint64_t base = gpu_addrs[ui];
-      eptrs[eid] = GpuGgmlExpert{
-          base + sp.subs[0].dst_off, base + sp.subs[1].dst_off, sp.meta0, sp.meta1,
-      };
-    }
-  } else if (b.expert_format == 1u) {
-    struct GpuQ3 { std::uint64_t w1q, w1s, w1b, w2q, w2s, w2b; };
-    auto* eptrs = static_cast<GpuQ3*>(b.expert_ptrs_buf.contents);
-    for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-      const std::uint32_t eid = uniq[ui];
-      const auto& sp = eng.hyprex->spec(tli, eid);
-      const std::uint64_t base = gpu_addrs[ui];
-      eptrs[eid] = GpuQ3{
-          base + sp.subs[0].dst_off, base + sp.subs[1].dst_off, base + sp.subs[2].dst_off,
-          base + sp.subs[3].dst_off, base + sp.subs[4].dst_off, base + sp.subs[5].dst_off,
-      };
-    }
-  }
-}
-
-std::size_t dedup_topk_ids(
-    const std::uint32_t* topk_ids,
-    std::size_t total_slots,
-    std::uint32_t num_experts,
-    std::uint32_t* uniq_out) noexcept {
-  std::uint8_t seen[512] = {};
-  std::size_t u_cnt = 0u;
-  for (std::size_t i = 0u; i < total_slots; ++i) {
-    const std::uint32_t eid = topk_ids[i];
-    if (eid < num_experts && !seen[eid]) {
-      seen[eid] = 1u;
-      uniq_out[u_cnt++] = eid;
-    }
-  }
-  return u_cnt;
 }
 
 }  // namespace
@@ -339,7 +294,8 @@ id<MTLBuffer> m5_hyprex_register_tiered_block(
     M5GpuBlock& gb,
     std::uint32_t tiered_layer_idx,
     std::vector<HyprexExpertSpec>& specs_out) {
-  if (bd.experts.size() != eng.moe_num_experts) {
+  const std::size_t expected_n = (bd.expert_format == 2u) ? bd.fitq_experts.size() : bd.experts.size();
+  if (expected_n != eng.moe_num_experts) {
     throw std::runtime_error("oxil-hyprex: block expert descriptor count mismatch");
   }
   const std::size_t inter = eng.moe_inter_dim;
@@ -417,6 +373,112 @@ id<MTLBuffer> m5_hyprex_register_tiered_block(
       sp.subs[1] = HyprexSubTensor{ex.w2_shard, ex.w2_off, w2_b, o_w2};
       specs_out.push_back(sp);
     }
+  } else if (bd.expert_format == 2u) {
+    ptr_entry_bytes = 80u;  // M5FitqExpertPtrsHost { 8*u64 + 4*u32 }
+    const std::size_t w1_tiles = (inter / 16u) * (lat / 16u);
+    const std::size_t w2_tiles = (lat / 16u) * (inter / 16u);
+    const std::uint32_t r1_b = static_cast<std::uint32_t>(inter * 4u);
+    const std::uint32_t i1_b = static_cast<std::uint32_t>((lat / 32u) * 4u);
+    const std::uint32_t o1_b = static_cast<std::uint32_t>((inter / 32u) * 4u);
+    const std::uint32_t r2_b = static_cast<std::uint32_t>(lat * 4u);
+    const std::uint32_t i2_b = static_cast<std::uint32_t>((inter / 32u) * 4u);
+    const std::uint32_t o2_b = static_cast<std::uint32_t>((lat / 32u) * 4u);
+    int c1_h = static_cast<int>(bd.fitq_experts[0].w1_code);
+    int c2_h = static_cast<int>(bd.fitq_experts[0].w2_code);
+    const std::uint32_t rot0 = bd.fitq_experts[0].w1_rot_in;
+    bool shared_i1 = (rot0 == 1u);
+    const std::uint8_t* i1_ptr0 = nullptr;
+    if (!shared_i1 && bd.fitq_experts[0].w1_isign_shard < eng.shards.size()) {
+      const auto& sh0 = eng.shards[bd.fitq_experts[0].w1_isign_shard];
+      if (bd.fitq_experts[0].w1_isign_off <= sh0.mmap_len &&
+          i1_b <= sh0.mmap_len - bd.fitq_experts[0].w1_isign_off) {
+        i1_ptr0 = static_cast<const std::uint8_t*>(sh0.mmap_ptr) + bd.fitq_experts[0].w1_isign_off;
+        shared_i1 = true;
+      }
+    }
+    for (std::size_t ei = 0u; ei < bd.fitq_experts.size(); ++ei) {
+      const auto& ex = bd.fitq_experts[ei];
+      const std::size_t tw1 = fitq_tile_words_hx(ex.w1_code);
+      const std::size_t tw2 = fitq_tile_words_hx(ex.w2_code);
+      if (tw1 == 0u || tw2 == 0u) throw std::runtime_error("oxil-hyprex: invalid FITQ trellis code");
+      if (static_cast<int>(ex.w1_code) != c1_h) c1_h = -1;
+      if (static_cast<int>(ex.w2_code) != c2_h) c2_h = -1;
+      if (shared_i1 && ei > 0u) {
+        if (ex.w1_rot_in != rot0) shared_i1 = false;
+        else if (rot0 > 1u) {
+          if (ex.w1_isign_shard >= eng.shards.size()) shared_i1 = false;
+          else {
+            const auto& shi = eng.shards[ex.w1_isign_shard];
+            if (ex.w1_isign_off > shi.mmap_len || i1_b > shi.mmap_len - ex.w1_isign_off ||
+                std::memcmp(i1_ptr0, static_cast<const std::uint8_t*>(shi.mmap_ptr) + ex.w1_isign_off, i1_b) != 0) {
+              shared_i1 = false;
+            }
+          }
+        }
+      }
+      const std::uint32_t w1_wb = static_cast<std::uint32_t>(w1_tiles * tw1 * 4u);
+      const std::uint32_t w2_wb = static_cast<std::uint32_t>(w2_tiles * tw2 * 4u);
+      const std::uint32_t o_r1 = static_cast<std::uint32_t>(align64_h(w1_wb));
+      const std::uint32_t o_i1 = static_cast<std::uint32_t>(o_r1 + align64_h(r1_b));
+      const std::uint32_t o_o1 = static_cast<std::uint32_t>(o_i1 + align64_h(i1_b));
+      const std::uint32_t o_w2 = static_cast<std::uint32_t>(o_o1 + align64_h(o1_b));
+      const std::uint32_t o_r2 = static_cast<std::uint32_t>(o_w2 + align64_h(w2_wb));
+      const std::uint32_t o_i2 = static_cast<std::uint32_t>(o_r2 + align64_h(r2_b));
+      const std::uint32_t o_o2 = static_cast<std::uint32_t>(o_i2 + align64_h(i2_b));
+      const std::uint32_t slot_b = static_cast<std::uint32_t>(o_o2 + align64_h(o2_b));
+      HyprexExpertSpec sp{};
+      sp.n_sub = 8u;
+      sp.slot_bytes = slot_b;
+      sp.meta0 = static_cast<std::uint32_t>(ex.w1_code) | (static_cast<std::uint32_t>(ex.w1_rot_in) << 16u);
+      sp.meta1 = static_cast<std::uint32_t>(ex.w2_code) | (static_cast<std::uint32_t>(ex.w2_rot_in) << 16u);
+      sp.subs[0] = HyprexSubTensor{ex.w1_words_shard, ex.w1_words_off, w1_wb, 0u};
+      sp.subs[1] = HyprexSubTensor{ex.w1_rscale_shard, ex.w1_rscale_off, r1_b, o_r1};
+      sp.subs[2] = HyprexSubTensor{ex.w1_isign_shard, ex.w1_isign_off, i1_b, o_i1};
+      sp.subs[3] = HyprexSubTensor{ex.w1_osign_shard, ex.w1_osign_off, o1_b, o_o1};
+      sp.subs[4] = HyprexSubTensor{ex.w2_words_shard, ex.w2_words_off, w2_wb, o_w2};
+      sp.subs[5] = HyprexSubTensor{ex.w2_rscale_shard, ex.w2_rscale_off, r2_b, o_r2};
+      sp.subs[6] = HyprexSubTensor{ex.w2_isign_shard, ex.w2_isign_off, i2_b, o_i2};
+      sp.subs[7] = HyprexSubTensor{ex.w2_osign_shard, ex.w2_osign_off, o2_b, o_o2};
+      specs_out.push_back(sp);
+    }
+    gb.fitq_w1_code = c1_h;
+    gb.fitq_w2_code = c2_h;
+    gb.fitq_shared_w1_isign = shared_i1;
+    (void)m5_fitq_base_psos();
+    const int pre_m = OxilContext::instance().caps().has_metal4_nax ? 4 : 1;
+    for (int m : {0, pre_m, 2}) {
+      (void)m5_fitq_exec_psos(c1_h, m);
+      if (c2_h != c1_h) (void)m5_fitq_exec_psos(c2_h, m);
+    }
+    OxilContext::instance().flush_binary_archive();
+  } else if (bd.expert_format == kM5ExpertAffine) {
+    ptr_entry_bytes = 56u;  // GpuAffine { 6*u64 + 2*u32 }
+    const std::uint32_t m1 = bd.expert_meta & 0xFFFFu;
+    const std::uint32_t m2 = bd.expert_meta >> 16u;
+    const std::uint32_t w1_b = static_cast<std::uint32_t>(inter * (lat * (m1 & 15u) / 8u));
+    const std::uint32_t sb1 = static_cast<std::uint32_t>(inter * (lat >> ((m1 >> 4u) & 15u)) * 2u);
+    const std::uint32_t w2_b = static_cast<std::uint32_t>(lat * (inter * (m2 & 15u) / 8u));
+    const std::uint32_t sb2 = static_cast<std::uint32_t>(lat * (inter >> ((m2 >> 4u) & 15u)) * 2u);
+    const std::uint32_t o1 = static_cast<std::uint32_t>(align64_h(w1_b));
+    const std::uint32_t o2 = static_cast<std::uint32_t>(o1 + align64_h(sb1));
+    const std::uint32_t o3 = static_cast<std::uint32_t>(o2 + align64_h(sb1));
+    const std::uint32_t o4 = static_cast<std::uint32_t>(o3 + align64_h(w2_b));
+    const std::uint32_t o5 = static_cast<std::uint32_t>(o4 + align64_h(sb2));
+    const std::uint32_t slot_b = static_cast<std::uint32_t>(o5 + align64_h(sb2));
+    for (const auto& ex : bd.experts) {
+      HyprexExpertSpec sp{};
+      sp.n_sub = 6u;
+      sp.slot_bytes = slot_b;
+      sp.meta0 = m1;
+      sp.meta1 = m2;
+      sp.subs[0] = HyprexSubTensor{ex.w1_shard, ex.w1_off, w1_b, 0u};
+      sp.subs[1] = HyprexSubTensor{ex.s1_shard, ex.s1_off, sb1, o1};
+      sp.subs[2] = HyprexSubTensor{ex.b1_shard, ex.b1_off, sb1, o2};
+      sp.subs[3] = HyprexSubTensor{ex.w2_shard, ex.w2_off, w2_b, o3};
+      sp.subs[4] = HyprexSubTensor{ex.s2_shard, ex.s2_off, sb2, o4};
+      sp.subs[5] = HyprexSubTensor{ex.b2_shard, ex.b2_off, sb2, o5};
+      specs_out.push_back(sp);
+    }
   } else {
     throw std::runtime_error("oxil-hyprex: unsupported expert_format");
   }
@@ -487,218 +549,6 @@ void m5_hyprex_finalize_arena(
       st.total_tiered_experts,
       double(st.arena_bytes) / double(1ULL << 30),
       eng.hyprex->slab_count());
-}
-
-void m5_hyprex_run_moe_block(
-    Mistral5EngineImpl& eng,
-    OxilCommandStream& s,
-    const Mistral5PsoTable& psos,
-    const M5GpuBlock& b,
-    std::size_t stage_idx,
-    const std::uint32_t* slot_ids,
-    std::size_t n_slots,
-    const M5ScratchLayout& L,
-    std::uint32_t T,
-    bool is_prefill,
-    bool any_probe) {
-  id<MTLBuffer> sc = eng.scratch_buf;
-  m5_encode_moe_router_and_shared(
-      s, psos, eng,
-      b.moe_gate, b.moe_router_bias_f32, b.moe_down, b.shared_w1, b.shared_w2,
-      sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
-  s.commit_and_wait();
-  if (any_probe) m5_cal_record_pre_moe(b.block_idx, b.shared_w1.out_dim, eng, L, T);
-
-  const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-      static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
-  std::uint32_t uniq[512];
-  const std::size_t u_cnt =
-      dedup_topk_ids(topk_ids, std::size_t(T) * eng.moe_top_k, eng.moe_num_experts, uniq);
-
-  std::uint64_t gpu_addrs[512];
-  const std::uint32_t tli = static_cast<std::uint32_t>(b.hyprex_layer_idx);
-  const bool bypass_changed = eng.hyprex->resolve_layer(tli, uniq, u_cnt, is_prefill, gpu_addrs);
-  if (bypass_changed) {
-#if OXIL_HAS_METAL32_SDK
-    eng.engine_res_dirty = true;
-#endif
-  }
-  fill_hyprex_expert_ptrs(eng, b, tli, uniq, u_cnt, gpu_addrs);
-
-  s.begin();
-  eng.sync_residency_and_attach_stage_slots(s, stage_idx, slot_ids, n_slots);
-  m5_encode_moe_routed_tail(
-      s, psos, eng,
-      b.moe_up, b.moe_latent_norm,
-      b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
-      b.fitq_shared_w1_isign,
-      sc, L.upd1, L, T);
-  if (any_probe) {
-    s.commit_and_wait();
-    m5_cal_record_post_moe(b.block_idx, b.expert_format, eng, L, T);
-    s.begin();
-    eng.sync_residency_and_attach_stage_slots(s, stage_idx, slot_ids, n_slots);
-  }
-}
-
-bool m5_hyprex_async_mode_a_enabled() noexcept {
-  const char* v = std::getenv("OXIL_HYPREX_SYNC");
-  return !(v && v[0] != '\0' && v[0] != '0');
-}
-
-void m5_hyprex_run_block_async_mode_a(
-    Mistral5EngineImpl& eng,
-    OxilCommandStream& s,
-    const Mistral5PsoTable& psos,
-    const M5GpuBlock& b,
-    std::size_t stage_idx,
-    const std::uint32_t* slot_ids,
-    std::size_t n_slots,
-    const M5ScratchLayout& L,
-    std::uint32_t T,
-    const std::function<void()>& encode_mixer) {
-  id<MTLBuffer> sc = eng.scratch_buf;
-
-  // 1. Append early shortcut router (`L.norm2 -> L.mws_{gate,lat,ids,w}`) onto the already-open
-  //    command buffer `s`, then sync to read `topk_ids` before GDP/DSA starts.
-  m5_encode_linear(s, psos, sc, L.norm2, b.moe_gate, sc, L.mws_gate, T, false, true, eng.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm2, b.moe_down, sc, L.mws_lat, T, false, false, eng.relu2_clamp);
-  s.barrier();
-  {
-    const M5HxRouterParamsHost rp{
-        T, eng.moe_num_experts, eng.moe_top_k, eng.moe_bias_on_score ? 1u : 0u,
-        eng.moe_routed_scale, 0u};
-    s.set_pipeline(psos.moe_router);
-    s.set_buffer(mk_hx_buf(sc, L.mws_gate), 0u);
-    s.set_buffer(mk_hx_ref(b.moe_router_bias_f32), 1u);
-    s.set_buffer(mk_hx_buf(sc, L.mws_ids), 2u);
-    s.set_buffer(mk_hx_buf(sc, L.mws_w), 3u);
-    s.set_bytes(&rp, sizeof(rp), 4u);
-    s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-  }
-  s.commit_and_wait();
-
-  const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-      static_cast<const std::uint8_t*>(sc.contents) + L.mws_ids);
-  std::uint32_t uniq[512];
-  const std::size_t u_cnt =
-      dedup_topk_ids(topk_ids, std::size_t(T) * eng.moe_top_k, eng.moe_num_experts, uniq);
-
-  if (eng.hyprex->maybe_shrink_bypass_on_decode()) {
-#if OXIL_HAS_METAL32_SDK
-    eng.engine_res_dirty = true;
-#endif
-  }
-
-  M5ScratchLayout L_tail = L;
-  L_tail.ws0 = L.mws_lat;
-  L_tail.ws9 = L.mws_ids;
-  L_tail.ws10 = L.mws_w;
-
-  auto encode_mixer_and_shared = [&]() {
-    encode_mixer();
-    const M5HxWideFusedParamsHost wfp{
-        T, eng.dim, eng.num_residuals, 0u, 0u, 0u, eng.wide_max_forget, eng.norm_eps};
-    s.set_pipeline(psos.wide_write_read_norm);
-    s.set_buffer(mk_hx_buf(sc, L.streams), 0u);
-    s.set_buffer(mk_hx_buf(sc, L.upd1), 1u);
-    s.set_buffer(mk_hx_buf(sc, L.upd1), 2u);
-    s.set_buffer(mk_hx_ref(b.attn_write_logit), 3u);
-    s.set_buffer(mk_hx_ref(b.attn_ret_logit), 4u);
-    s.set_buffer(mk_hx_ref(b.ffn_read_logit), 5u);
-    s.set_buffer(mk_hx_ref(b.ffn_norm), 6u);
-    s.set_buffer(mk_hx_buf(sc, L.norm1), 7u);
-    s.set_buffer(mk_hx_ref(b.ffn_read_logit), 8u);
-    s.set_buffer(mk_hx_ref(b.ffn_norm), 9u);
-    s.set_buffer(mk_hx_buf(sc, L.upd2), 10u);
-    s.set_bytes(&wfp, sizeof(wfp), 11u);
-    s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-    s.barrier();
-
-    m5_encode_linear(s, psos, sc, L.norm1, b.shared_w1, sc, L.ws1, T, true, false, eng.relu2_clamp);
-    s.barrier();
-    m5_encode_linear(s, psos, sc, L.ws1, b.shared_w2, sc, L.upd2, T, false, false, eng.relu2_clamp);
-    s.barrier();
-  };
-
-  std::uint64_t gpu_addrs[512];
-  const std::uint32_t tli = static_cast<std::uint32_t>(b.hyprex_layer_idx);
-
-  // 2a. 100% cache hit fast path: single fused CB for Mixer + Shared + Routed Tail!
-  if (eng.hyprex->try_resolve_hits_only(tli, uniq, u_cnt, gpu_addrs)) {
-    fill_hyprex_expert_ptrs(eng, b, tli, uniq, u_cnt, gpu_addrs);
-    s.begin();
-    eng.sync_residency_and_attach_stage_slots(s, stage_idx, slot_ids, n_slots);
-    encode_mixer_and_shared();
-    m5_encode_moe_routed_tail(
-        s, psos, eng,
-        b.moe_up, b.moe_latent_norm,
-        b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
-        b.fitq_shared_w1_isign,
-        sc, L.upd1, L_tail, T);
-    return;
-  }
-
-  // 2b. Mode A Async Overlap (>= 1 miss): open CB2 + attach residency BEFORE spawning GCD so
-  //     `bypass_slabs_` is never raced, then overlap SSD F_NOCACHE reads with GPU Mixer + Shared!
-  s.begin();
-  eng.sync_residency_and_attach_stage_slots(s, stage_idx, slot_ids, n_slots);
-
-  struct AsyncIoCtx {
-    HyprexArena* arena = nullptr;
-    std::uint32_t tli = 0u;
-    const std::uint32_t* uniq = nullptr;
-    std::size_t u_cnt = 0u;
-    std::uint64_t* gpu_addrs = nullptr;
-    bool bypass_changed = false;
-    std::exception_ptr exc = nullptr;
-  } io_ctx{eng.hyprex.get(), tli, uniq, u_cnt, gpu_addrs, false, nullptr};
-
-  dispatch_group_t grp = dispatch_group_create();
-  struct GroupGuard {
-    dispatch_group_t g = nil;
-    bool joined = false;
-    void join() noexcept {
-      if (!joined && g) {
-        dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
-        joined = true;
-      }
-    }
-    ~GroupGuard() { join(); }
-  } guard{grp, false};
-
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-  dispatch_group_async_f(grp, q, &io_ctx, [](void* raw) {
-    auto* c = static_cast<AsyncIoCtx*>(raw);
-    try {
-      c->bypass_changed = c->arena->resolve_layer(c->tli, c->uniq, c->u_cnt, false, c->gpu_addrs);
-    } catch (...) {
-      c->exc = std::current_exception();
-    }
-  });
-
-  encode_mixer_and_shared();
-  s.commit();
-
-  guard.join();
-  s.wait_and_check_committed();
-  if (io_ctx.exc) std::rethrow_exception(io_ctx.exc);
-  if (io_ctx.bypass_changed) {
-#if OXIL_HAS_METAL32_SDK
-    eng.engine_res_dirty = true;
-#endif
-  }
-  fill_hyprex_expert_ptrs(eng, b, tli, uniq, u_cnt, gpu_addrs);
-
-  // 3. Routed MoE tail in CB3 (remains open for `wide_write_read_next` + next layer's router!).
-  s.begin();
-  eng.sync_residency_and_attach_stage_slots(s, stage_idx, slot_ids, n_slots);
-  m5_encode_moe_routed_tail(
-      s, psos, eng,
-      b.moe_up, b.moe_latent_norm,
-      b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
-      b.fitq_shared_w1_isign,
-      sc, L.upd1, L_tail, T);
 }
 
 M5HyprexStats oxil_metal_m5_hyprex_stats(std::uint64_t handle) {

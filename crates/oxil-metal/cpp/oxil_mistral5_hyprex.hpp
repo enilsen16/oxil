@@ -89,9 +89,10 @@ bool m5_hyprex_async_mode_a_enabled() noexcept;
 // Mode A Async Overlap for tiered Mistral 5 MoE blocks (`T <= 16`):
 // Appends early router (`L.norm2 -> L.mws_{lat,ids,w}`) onto open `s`, waits, then either:
 //  - 100% HIT fast path: encodes Mixer + Shared + Routed Tail in ONE single command buffer;
-//  - >= 1 MISS overlap path: runs `F_NOCACHE QD=8` miss fetch on GCD concurrently with an async
-//    GPU command buffer executing `encode_mixer() + wide_write_read_norm + shared_w1/w2`, then
-//    dispatches `moe_routed_tail` with zero DVFS idle gap and 0-ULP bit-identical math.
+//  - >= 1 MISS overlap path: submits `encode_mixer(aux) + wide_write + shared` asynchronously on
+//    `eng.hyprex_aux_stream` while the main thread directly runs `F_NOCACHE QD=8` miss fetch, then
+//    chains `moe_routed_tail` on `s` via GPU-side `wait_for(aux)` + `barrier_queue_dispatch()`
+//    with ZERO second CPU-GPU wait per layer!
 void m5_hyprex_run_block_async_mode_a(
     Mistral5EngineImpl& eng,
     OxilCommandStream& s,
@@ -102,7 +103,7 @@ void m5_hyprex_run_block_async_mode_a(
     std::size_t n_slots,
     const M5ScratchLayout& L,
     std::uint32_t T,
-    const std::function<void()>& encode_mixer);
+    const std::function<void(OxilCommandStream&)>& encode_mixer);
 
 #endif
 

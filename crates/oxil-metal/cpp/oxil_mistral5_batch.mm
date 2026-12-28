@@ -420,11 +420,11 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
         if (b.ffn_kind == 2u && b.stream_experts_ondemand && B <= 16u &&
             m5_hyprex_async_mode_a_enabled()) {
           m5_hyprex_run_block_async_mode_a(
-              *eng, s, psos, b, si, slot_ids.data(), B, L, B, [&]() {
+              *eng, s, psos, b, si, slot_ids.data(), B, L, B, [&](OxilCommandStream& ms) {
                 if (!b.is_dsa) {
-                  encode_gdp_batch_block(s, psos, *eng, b, L, B);
+                  encode_gdp_batch_block(ms, psos, *eng, b, L, B);
                 } else {
-                  encode_dsa_batch_block(s, psos, *eng, b, bslots, L, B, max_total_kv);
+                  encode_dsa_batch_block(ms, psos, *eng, b, bslots, L, B, max_total_kv);
                 }
               });
           m5_encode_wide_write_read_next(
@@ -543,6 +543,7 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
       }
 
       s.commit_and_wait();
+      if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
     }
 
     const auto* fh_ptr = static_cast<const std::uint8_t*>(sc.contents) + L.final_h;

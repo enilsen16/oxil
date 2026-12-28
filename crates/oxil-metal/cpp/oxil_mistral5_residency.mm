@@ -198,6 +198,10 @@ void populate_scratch_residency(
   add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf); add(eng.hypic_seam_probe_buf);
   add(eng.batch_gdp_conv_ptrs_buf); add(eng.batch_gdp_ssm_ptrs_buf);
   s.add_internal_residency(set);
+  if (eng.stream && eng.stream.get() != &s) eng.stream->add_internal_residency(set);
+  if (eng.hyprex_aux_stream && eng.hyprex_aux_stream.get() != &s) {
+    eng.hyprex_aux_stream->add_internal_residency(set);
+  }
   [set commit];
 #else
   (void)eng; (void)s; (void)set;
@@ -691,8 +695,10 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
       }
       weights_res_dirty = false;
     }
-    // Tier 2: shared engine scratch / logits / argmax / uniform ring
-    const std::uint64_t stream_res_gen = s.residency_gen();
+    // Tier 2: shared engine scratch / logits / argmax / uniform ring (incl. HYPREX aux stream)
+    const std::uint64_t stream_res_gen =
+        (stream ? stream->residency_gen() : 0ULL) ^
+        (hyprex_aux_stream ? (hyprex_aux_stream->residency_gen() * 0x9E3779B97F4A7C15ULL) : 0ULL);
     if (engine_res_dirty || !scratch_res_set || stream_res_gen != last_stream_res_gen) {
       if (!scratch_res_set) {
         MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];

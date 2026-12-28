@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use oxil_metal::mistral5::{
-    M5BlockDesc, M5EngineInitDesc, M5ExpertDesc, M5LinearDesc, M5MtpDesc, M5TensorRef,
-    Mistral5MetalEngine,
+    M5BlockDesc, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc, M5MtpDesc,
+    M5TensorRef, Mistral5MetalEngine,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -215,6 +215,127 @@ impl ShardBuilder {
             b2_off: 0,
         }
     }
+
+    fn push_affine_4bit_g64_expert(&mut self, inter: usize, lat: usize) -> M5ExpertDesc {
+        // MLX Affine 4-bit g=64 bf16 scales/biases (`meta = 0x64`): 4-byte aligned weights & sb.
+        self.buf.extend_from_slice(&[0x4Du8; 144]);
+        self.push_align(16);
+        let push_aff = |sb: &mut Self, rows: usize, cols: usize| -> (u64, u64, u64) {
+            let w_off = sb.buf.len() as u64;
+            for _ in 0..(rows * (cols / 2)) {
+                let b = (sb.next_u32() & 0xFF) as u8;
+                sb.buf.push(b);
+            }
+            sb.push_align(16);
+            let s_off = sb.buf.len() as u64;
+            for _ in 0..(rows * (cols / 64)) {
+                let f = 0.015 + sb.next_f32(0.005).abs();
+                let u = f.to_bits();
+                let bf = ((u.wrapping_add(0x7FFF + ((u >> 16) & 1))) >> 16) as u16;
+                sb.buf.extend_from_slice(&bf.to_le_bytes());
+            }
+            sb.push_align(16);
+            let b_off = sb.buf.len() as u64;
+            for _ in 0..(rows * (cols / 64)) {
+                let f = sb.next_f32(0.05);
+                let u = f.to_bits();
+                let bf = ((u.wrapping_add(0x7FFF + ((u >> 16) & 1))) >> 16) as u16;
+                sb.buf.extend_from_slice(&bf.to_le_bytes());
+            }
+            (w_off, s_off, b_off)
+        };
+        let (w1_off, s1_off, b1_off) = push_aff(self, inter, lat);
+        let (w2_off, s2_off, b2_off) = push_aff(self, lat, inter);
+        M5ExpertDesc {
+            w1_shard: 0,
+            w1_off,
+            s1_shard: 0,
+            s1_off,
+            b1_shard: 0,
+            b1_off,
+            w2_shard: 0,
+            w2_off,
+            s2_shard: 0,
+            s2_off,
+            b2_shard: 0,
+            b2_off,
+        }
+    }
+
+    fn push_fitq_expert(
+        &mut self,
+        inter: usize,
+        lat: usize,
+        shared_w1_isign: &[u32],
+    ) -> M5FitqExpertDesc {
+        // FITQ oQh v2 (`code = 2` -> 24 u32 words per 16x16 tile, `rot_in = 128`).
+        // Deliberately use shared `w1_isign` across all experts (exercises `topk_ids[0]` path!)
+        // and distinct per-expert `w2_isign`.
+        self.buf.extend_from_slice(&[0x6Bu8; 112]);
+        self.push_align(16);
+        let push_mat = |sb: &mut Self,
+                        out_d: usize,
+                        in_d: usize,
+                        fixed_isign: Option<&[u32]>|
+         -> (u64, u64, u64, u64) {
+            sb.push_align(16);
+            let w_off = sb.buf.len() as u64;
+            let n_words = (out_d / 16) * (in_d / 16) * 24;
+            for _ in 0..n_words {
+                let word = sb.next_u32();
+                sb.buf.extend_from_slice(&word.to_le_bytes());
+            }
+            sb.push_align(16);
+            let r_off = sb.buf.len() as u64;
+            for _ in 0..out_d {
+                let rs = 0.04 + sb.next_f32(0.01).abs();
+                sb.buf.extend_from_slice(&rs.to_le_bytes());
+            }
+            sb.push_align(16);
+            let i_off = sb.buf.len() as u64;
+            if let Some(fixed) = fixed_isign {
+                for &w in fixed {
+                    sb.buf.extend_from_slice(&w.to_le_bytes());
+                }
+            } else {
+                for _ in 0..(in_d / 32) {
+                    let w = sb.next_u32();
+                    sb.buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            sb.push_align(16);
+            let o_off = sb.buf.len() as u64;
+            for _ in 0..(out_d / 32) {
+                let w = sb.next_u32();
+                sb.buf.extend_from_slice(&w.to_le_bytes());
+            }
+            (w_off, r_off, i_off, o_off)
+        };
+        let (w1_w, w1_r, w1_i, w1_o) = push_mat(self, inter, lat, Some(shared_w1_isign));
+        let (w2_w, w2_r, w2_i, w2_o) = push_mat(self, lat, inter, None);
+        M5FitqExpertDesc {
+            w1_words_shard: 0,
+            w1_words_off: w1_w,
+            w1_rscale_shard: 0,
+            w1_rscale_off: w1_r,
+            w1_isign_shard: 0,
+            w1_isign_off: w1_i,
+            w1_osign_shard: 0,
+            w1_osign_off: w1_o,
+            w1_code: 2,
+            w1_rot_in: 128,
+            w2_words_shard: 0,
+            w2_words_off: w2_w,
+            w2_rscale_shard: 0,
+            w2_rscale_off: w2_r,
+            w2_isign_shard: 0,
+            w2_isign_off: w2_i,
+            w2_osign_shard: 0,
+            w2_osign_off: w2_o,
+            w2_code: 2,
+            w2_rot_in: 128,
+        }
+    }
 }
 
 struct TempShard {
@@ -276,10 +397,10 @@ fn build_synthetic_m5(
             shared_w1: sb.push_bf16_linear(INTER, DIM, 0.05),
             shared_w2: sb.push_bf16_linear(DIM, INTER, 0.05),
             expert_format,
-            expert_meta: if expert_format == 4 {
-                8u32 | (8u32 << 16)
-            } else {
-                0
+            expert_meta: match expert_format {
+                4 => 8u32 | (8u32 << 16),
+                3 => 0x64u32 | (0x64u32 << 16),
+                _ => 0,
             },
             ..M5BlockDesc::default()
         };
@@ -304,16 +425,25 @@ fn build_synthetic_m5(
             bd.gdp_o_norm = sb.push_bf16_vec((GDP_HEADS * 64) as usize, 0.05, 1.0);
         }
 
-        let mut experts = Vec::with_capacity(NUM_EXPERTS as usize);
-        for _ in 0..NUM_EXPERTS {
-            let ex = if expert_format == 4 {
-                sb.push_ggml_q8_0_expert(INTER as usize, LAT as usize)
-            } else {
-                sb.push_mxfp4_expert(INTER as usize, LAT as usize)
-            };
-            experts.push(ex);
+        if expert_format == 2 {
+            let shared_isign: Vec<u32> = (0..(LAT / 32)).map(|_| sb.next_u32()).collect();
+            let mut fitq_experts = Vec::with_capacity(NUM_EXPERTS as usize);
+            for _ in 0..NUM_EXPERTS {
+                fitq_experts.push(sb.push_fitq_expert(INTER as usize, LAT as usize, &shared_isign));
+            }
+            bd.fitq_experts = fitq_experts;
+        } else {
+            let mut experts = Vec::with_capacity(NUM_EXPERTS as usize);
+            for _ in 0..NUM_EXPERTS {
+                let ex = match expert_format {
+                    4 => sb.push_ggml_q8_0_expert(INTER as usize, LAT as usize),
+                    3 => sb.push_affine_4bit_g64_expert(INTER as usize, LAT as usize),
+                    _ => sb.push_mxfp4_expert(INTER as usize, LAT as usize),
+                };
+                experts.push(ex);
+            }
+            bd.experts = experts;
         }
-        bd.experts = experts;
         blocks.push(bd);
     }
 
@@ -600,6 +730,17 @@ fn hyprex_mxfp4_bit_exact_0ulp_parity_all_paths() -> Result<(), Box<dyn std::err
 #[test]
 fn hyprex_ggml_q8_0_bit_exact_0ulp_parity_all_paths() -> Result<(), Box<dyn std::error::Error>> {
     verify_format_bit_exact("ggml_q8_0", 4, false)
+}
+
+#[test]
+fn hyprex_affine_4bit_g64_bit_exact_0ulp_parity_all_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    verify_format_bit_exact("affine_4bit_g64", 3, false)
+}
+
+#[test]
+fn hyprex_fitq_oqh_v2_bit_exact_0ulp_parity_all_paths() -> Result<(), Box<dyn std::error::Error>> {
+    verify_format_bit_exact("fitq_oqh_v2", 2, false)
 }
 
 #[test]

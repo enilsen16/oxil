@@ -18,6 +18,19 @@ struct HealthDiagPayload: Decodable {
     let last_prompt_tokens: Int?
 }
 
+struct HealthHyprexPayload: Decodable {
+    let pinned_layers: UInt32?
+    let tiered_layers: UInt32?
+    let arena_slots: UInt32?
+    let total_tiered_experts: UInt32?
+    let arena_bytes: UInt64?
+    let bypass_bytes: UInt64?
+    let resident_weight_bytes: UInt64?
+    let hit_rate: Double?
+    let ssd_read_bytes: UInt64?
+    let ssd_read_ms: Double?
+}
+
 struct HealthPayload: Decodable {
     let status: String?
     let version: String?
@@ -26,6 +39,8 @@ struct HealthPayload: Decodable {
     let model_format: String?
     let decode_backend: String?
     let nax_active: Bool?
+    let hyprex_active: Bool?
+    let hyprex: HealthHyprexPayload?
     let kv_mode: String?
     let dflash_loaded: Bool?
     let mtp_loaded: Bool?
@@ -72,6 +87,11 @@ struct NotchSnapshot {
     var modelFormat: String = ""
     var backendLabel: String = "Metal 4"
     var naxActive: Bool = false
+    var hyprexActive: Bool = false
+    var hyprexPinnedLayers: UInt32 = 0
+    var hyprexTieredLayers: UInt32 = 0
+    var hyprexHitRate: Double = 0
+    var hyprexSsdGBs: Double = 0
     var kvMode: String = ""
     var dflashLoaded: Bool = false
     var mtpLoaded: Bool = false
@@ -208,10 +228,20 @@ final class MetricsPoller {
         s.modelFormat = (p.model_format ?? "").uppercased()
         s.naxActive = p.nax_active ?? false
         let rawBe = p.decode_backend ?? "direct-metal4"
-        if rawBe.contains("nax") { s.backendLabel = "Metal 4 NAX" }
+        if rawBe.contains("metal3") && rawBe.contains("nax") { s.backendLabel = "Metal 3 NAX" }
+        else if rawBe.contains("nax") { s.backendLabel = "Metal 4 NAX" }
         else if rawBe.contains("metal4") { s.backendLabel = "Metal 4" }
         else if rawBe.contains("metal3") { s.backendLabel = "Metal 3" }
         else { s.backendLabel = rawBe }
+        s.hyprexActive = p.hyprex_active ?? false
+        if let hx = p.hyprex {
+            s.hyprexPinnedLayers = hx.pinned_layers ?? 0
+            s.hyprexTieredLayers = hx.tiered_layers ?? 0
+            s.hyprexHitRate = hx.hit_rate ?? 0
+            let rb = Double(hx.ssd_read_bytes ?? 0)
+            let ms = hx.ssd_read_ms ?? 0
+            if rb > 0 && ms > 0 { s.hyprexSsdGBs = (rb / 1e9) / (ms / 1000.0) }
+        }
         s.kvMode = (p.kv_mode ?? "").uppercased()
         s.dflashLoaded = p.dflash_loaded ?? false
         s.mtpLoaded = p.mtp_loaded ?? false
@@ -221,7 +251,9 @@ final class MetricsPoller {
         let phys = p.phys_footprint_bytes ?? 0
         let mapped = p.mapped_weight_bytes ?? 0
         let weightRes = p.diag?.weight_residency_bytes ?? 0
-        let residentBytes = max(phys, max(mapped, weightRes))
+        let residentBytes = s.hyprexActive
+            ? max(phys, p.hyprex?.resident_weight_bytes ?? weightRes)
+            : max(phys, max(mapped, weightRes))
         s.residentGB = Double(residentBytes) / 1_073_741_824.0
         s.swapUsedMB = swapMB
         if swapMB < baselineSwapMB { baselineSwapMB = swapMB }

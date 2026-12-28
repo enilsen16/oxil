@@ -218,14 +218,14 @@ M5StepOut m5_forward_core(
         if (!prof && !any_probe && !hypic_active_here && T < 16u &&
             b.ffn_kind == 2u && b.stream_experts_ondemand && m5_hyprex_async_mode_a_enabled()) {
           m5_hyprex_run_block_async_mode_a(
-              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, [&]() {
+              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, [&](OxilCommandStream& ms) {
                 if (!b.is_dsa) {
                   m5_encode_gdp_core(
-                      s, psos, *eng, b, slot.gdp_states[b.gdp_idx],
+                      ms, psos, *eng, b, slot.gdp_states[b.gdp_idx],
                       sc, L.norm1, sc, L.upd1, L, T, save_spec_snapshots);
                 } else {
                   m5_encode_dsa_core(
-                      s, psos, *eng,
+                      ms, psos, *eng,
                       b.dsa_wq, b.dsa_wk, b.dsa_wv, b.dsa_wo,
                       b.has_indexer, b.use_sparse,
                       b.idx_q_ln_w, b.idx_q_ln_b, b.idx_k_ln_w, b.idx_k_ln_b,
@@ -421,6 +421,7 @@ M5StepOut m5_forward_core(
       }
 
       s.commit_and_wait();
+      if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
       if (act_dir && st.includes_head) {
         m5_cal_record_final_h(*eng, L, T);
       }

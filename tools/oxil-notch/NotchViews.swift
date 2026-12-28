@@ -264,6 +264,7 @@ final class NotchContentView: NSView {
         var addons: [String] = []
         if s.dflashLoaded { addons.append("DFlash2") }
         if s.mtpLoaded { addons.append("MTP") }
+        if s.hyprexActive { addons.append("HYPREX") }
         if s.visionLoaded && s.visionResident { addons.append("Vision") }
         if !addons.isEmpty { modelLine += " · \(addons.joined(separator: " + "))" }
         expModelLbl.stringValue = modelLine
@@ -331,7 +332,19 @@ final class NotchContentView: NSView {
             : String(format: "Swap +%.0f MB", s.swapDeltaMB)
         swapLbl.stringValue = swapTxt
         swapLbl.textColor = s.swapDeltaMB >= 64 ? OxilDS.accent : OxilDS.muted
-        thermalLbl.stringValue = s.thermalState.capitalized
+        if s.hyprexActive && s.thermalState == "nominal" {
+            let hitPct = Int((s.hyprexHitRate * 100.0).rounded())
+            if s.hyprexSsdGBs >= 0.1 {
+                thermalLbl.stringValue = String(format: "HX %d%% · %.1fG/s", hitPct, s.hyprexSsdGBs)
+            } else {
+                thermalLbl.stringValue = "HX \(s.hyprexPinnedLayers)/\(s.hyprexPinnedLayers + s.hyprexTieredLayers)P"
+            }
+            thermalLbl.textColor = OxilDS.muted
+        } else {
+            thermalLbl.stringValue = s.thermalState.capitalized
+            thermalLbl.textColor = (s.thermalState == "serious" || s.thermalState == "critical")
+                ? OxilDS.accent : OxilDS.faint
+        }
         needsLayout = true
     }
 

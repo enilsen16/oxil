@@ -333,6 +333,7 @@ struct Mistral5EngineImpl {
   bool hyprex_tight_dense = false;
   std::uint64_t hyprex_resident_weight_bytes = 0;
   std::unique_ptr<HyprexArena> hyprex;
+  std::unique_ptr<OxilCommandStream> hyprex_aux_stream;
 
   // Shared step-transient buffers (reused across slots on single stream)
   id<MTLBuffer> tok_id_buf = nil;        // [512] uint32

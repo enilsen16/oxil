@@ -1,6 +1,7 @@
 #import "oxil_hyprex.hpp"
 #import "oxil_context.hpp"
 
+#import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -25,6 +26,28 @@ namespace {
 
 constexpr std::size_t kIoPage = 16384u;
 constexpr std::size_t kMaxIoWorkers = 8u;         // Step 0A sweet spot: 6.46 GB/s, +0 MB page cache
+constexpr std::size_t kThermalIoWorkers = 4u;     // Fanless / Low-Power guardrail: halves peak SSD heat
+
+std::size_t effective_io_workers() noexcept {
+  static std::atomic<std::uint64_t> check_cnt{0u};
+  static std::atomic<std::size_t> cached_qd{kMaxIoWorkers};
+  static std::atomic<bool> logged_throttle{false};
+  const std::uint64_t n = check_cnt.fetch_add(1u, std::memory_order_relaxed);
+  if ((n & 63u) == 0u) {
+    NSProcessInfo* pi = [NSProcessInfo processInfo];
+    const bool throttled =
+        pi.lowPowerModeEnabled || (pi.thermalState >= NSProcessInfoThermalStateSerious);
+    const std::size_t qd = throttled ? kThermalIoWorkers : kMaxIoWorkers;
+    cached_qd.store(qd, std::memory_order_relaxed);
+    if (throttled && !logged_throttle.exchange(true, std::memory_order_relaxed)) {
+      std::fprintf(
+          stderr,
+          "[oxil-hyprex] thermal/low-power guardrail active: capping SSD I/O workers %zu -> %zu\n",
+          kMaxIoWorkers, kThermalIoWorkers);
+    }
+  }
+  return cached_qd.load(std::memory_order_relaxed);
+}
 constexpr std::uint64_t kDefaultMaxSlab = 1ULL << 30;  // 1 GiB slabs (well below maxBufferLength)
 constexpr std::uint64_t kDefaultBypassSlab = 256ULL << 20;
 constexpr std::uint64_t kBypassShrinkThreshold = 256ULL << 20;
@@ -375,7 +398,7 @@ void HyprexArena::execute_io_batch(const std::vector<IoTask>& tasks) {
     }
   };
 
-  const std::size_t n_workers = std::min<std::size_t>(tasks.size(), kMaxIoWorkers);
+  const std::size_t n_workers = std::min<std::size_t>(tasks.size(), effective_io_workers());
   if (n_workers <= 1u) {
     worker_fn(&wctx, 0u);
   } else {
