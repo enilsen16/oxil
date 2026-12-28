@@ -205,7 +205,10 @@ OxilContext::OxilContext() {
       caps_.has_metal4_queue = (queue_m4_ != nil);
       const char* no_nax = std::getenv("OXIL_NO_METAL4_NAX");
       const bool allow_nax = (!no_nax || no_nax[0] == '\0' || no_nax[0] == '0');
-      if (allow_nax && caps_.apple_family >= 10 && caps_.has_metal4_queue) {
+      // MSL 4.0 NAX (`mpp::tensor_ops::matmul2d`) compiles and executes natively on both
+      // `MTL4CommandQueue` and `MTLCommandQueue`, so probe NAX independently of `has_metal4_queue`
+      // (preserves Apple10+ NAX acceleration even under `OXIL_NO_METAL4=1` or Metal 3 fallback).
+      if (allow_nax && caps_.apple_family >= 10) {
         if (@available(macOS 26.2, *)) {
           // Tiny 7-line NAX probe (~10ms vs ~400ms full qgemm compile) to verify MPP matmul2d.
           MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];

@@ -664,11 +664,11 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
           double(adm.required_bytes) / double(1ULL << 30),
           double(adm.budget_bytes) / double(1ULL << 30));
     }
-    eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
+    eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true, 1);
 
     eng->arena = std::make_unique<OxilArena>(dev, arena_bytes, 64ULL << 10);
     if (eng->dflash.enabled) {
-      eng->stream_tail = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
+      eng->stream_tail = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true, 1);
       eng->tail_arena = std::make_unique<OxilArena>(dev, 32ULL << 20, 16ULL << 10);
       const std::size_t ah_bytes =
           std::size_t(std::max(eng->dflash.block_size, 16u)) * std::size_t(eng->dflash.hidden_size) * 2u;

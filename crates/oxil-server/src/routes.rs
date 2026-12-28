@@ -371,9 +371,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     };
 
     // Fail-fast demotion: while the process is poisoned by a confirmed GPU-wait timeout every
-    // new stream constructs on `queue_m3_`, so `/health` reports `direct-metal3`.
+    // new stream constructs on `queue_m3_`, while Apple10+ NAX stays active on Metal 3.
     let decode_backend = if oxil_metal::m4_poisoned() {
-        decode_backend.map(|_| "direct-metal3".to_owned())
+        let tag = if oxil_metal::probe_caps().has_metal4_nax {
+            "direct-metal3-nax"
+        } else {
+            "direct-metal3"
+        };
+        decode_backend.map(|_| tag.to_owned())
     } else {
         decode_backend
     };

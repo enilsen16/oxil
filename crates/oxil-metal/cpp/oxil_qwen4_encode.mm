@@ -545,7 +545,7 @@ void encode_q4_moe_block(
   const auto nax_bits_ok = [](std::uint32_t b) noexcept {
     return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
   };
-  const bool use_chained_nax = stream.using_metal4() && oxil_nax_reg_available() &&
+  const bool use_chained_nax = stream.nax_enabled() && oxil_nax_reg_available() &&
       !separate_shared && L >= 3u && L <= 32u && H <= 4096u && m.num_experts <= 256u &&
       (H % 64u) == 0u && (m.intermediate_size % 64u) == 0u &&
       nax_bits_ok(m.rt_gate_up.bits) && nax_bits_ok(m.sh_gate_up.bits) &&
@@ -654,7 +654,7 @@ void encode_q4_moe_block(
   }
   oxil_stage_prof_mark(stream, kProfMoeGuS, 2);
 
-  const bool nax_hw = stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const bool nax_hw = stream.nax_enabled();
   const auto nax_bits = [](std::uint32_t b) noexcept {
     return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
   };

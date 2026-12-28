@@ -491,7 +491,7 @@ void m5_encode_dsa_core(
     }
   }
 
-  const bool use_dsa_nax = s.using_metal4() && e.head_dim == 256u && e.n_heads == 16u &&
+  const bool use_dsa_nax = s.nax_enabled() && e.head_dim == 256u && e.n_heads == 16u &&
       ((split_k == 1u) ? oxil_attn_nax_prefill_ok() : oxil_attn_nax_decode_ok());
   if (use_dsa_nax) {
     M5DsaNaxParams ndp{}; std::memcpy(&ndp, &dp, sizeof(ndp));
@@ -578,7 +578,7 @@ void m5_encode_moe_routed_tail(
   const M5MoeParamsHost mp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
-  if (s.using_metal4() && oxil_nax_reg_available() && T >= 3u && T <= 256u &&
+  if (s.nax_enabled() && oxil_nax_reg_available() && T >= 3u && T <= 256u &&
       (expert_format == 0u || expert_format == 1u) && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u) {
     M5MoeChainedArgs ca{T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim, e.moe_num_experts,
         e.relu2_clamp, experts_is_q3, true, mk_buf(sc, L.ws0), mk_buf(sc, L.ws9), mk_buf(sc, L.ws10),
@@ -588,7 +588,7 @@ void m5_encode_moe_routed_tail(
     s.barrier();
   } else if (T >= 16u) {
     const bool use_moe_nax =
-        s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+        s.nax_enabled() &&
         mps.w1_grp_nax != nil && mps.w2_grp_nax != nil &&
         (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u;
     M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : 32u;

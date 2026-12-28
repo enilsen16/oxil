@@ -168,7 +168,7 @@ bool try_encode_qgemm_nax_or_a9(
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
     const QgemmParams& params, const BufRef* prescaled_x, const BufRef* prescaled_unscale) {
   const auto& caps = OxilContext::instance().caps();
-  if (stream.using_metal4() && caps.has_metal4_nax) {
+  if (stream.nax_enabled()) {
     if (params.M <= 32u && nax_reg_qgemm_eligible(params, w.offset)) {
       encode_qgemm_nax_reg(stream, arena, x, w, s, b, y, params);
       return true;
@@ -381,7 +381,7 @@ bool encode_qgemm_multi4(
     return (targets[i].n > 0u) ? targets[i] : targets[first_active];
   };
 
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax) {
+  if (stream.nax_enabled()) {
     if (try_encode_qgemm_multi4_nax_fast(stream, x, targets, m, k, bits, gs, dtype_flags)) {
       return true;
     }
@@ -601,7 +601,7 @@ bool encode_qgemm_swiglu_auto(
           stream, x, wg, sg, bg, wu, su, bu, y, params)) {
     return true;
   }
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax &&
+  if (stream.nax_enabled() &&
       (dtype_flags & 1u) == 0u && (bits == 4u || bits == 6u || bits == 8u) && m <= 24u) {
     const std::uint32_t tm = 16u;
     const std::uint32_t bi = (bits == 4u) ? 0u : ((bits == 6u) ? 1u : 2u);

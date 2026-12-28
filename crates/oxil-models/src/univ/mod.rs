@@ -201,18 +201,17 @@ impl UniversalModel {
         self.load_secs
     }
 
-    /// Returns the actual active Metal backend tag (`"direct-metal4-nax"`, `"direct-metal4"`, or
-    /// `"direct-metal3"`), reflecting both Apple10+ NAX availability and any working-set fallback (#67).
+    /// Returns the actual active Metal backend tag (`"direct-metal4-nax"`, `"direct-metal4"`,
+    /// `"direct-metal3-nax"`, or `"direct-metal3"`), reflecting decoupled Apple10+ NAX and any
+    /// working-set Metal 3 fallback (#67).
     #[must_use]
     pub fn decode_backend_tag(&self) -> &'static str {
-        if self.engine.using_metal4() {
-            if oxil_metal::probe_caps().has_metal4_nax {
-                "direct-metal4-nax"
-            } else {
-                "direct-metal4"
-            }
-        } else {
-            "direct-metal3"
+        let has_nax = oxil_metal::probe_caps().has_metal4_nax;
+        match (self.engine.using_metal4(), has_nax) {
+            (true, true) => "direct-metal4-nax",
+            (true, false) => "direct-metal4",
+            (false, true) => "direct-metal3-nax",
+            (false, false) => "direct-metal3",
         }
     }
 

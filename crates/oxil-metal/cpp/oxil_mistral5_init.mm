@@ -484,7 +484,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const bool prefer_m4 =
         (!force_m3 || force_m3[0] == '0' || force_m3[0] == '\0') &&
         ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
-    eng->stream = std::make_unique<OxilCommandStream>(prefer_m4, /*attach_weights=*/false);
+    eng->stream = std::make_unique<OxilCommandStream>(
+        prefer_m4, /*attach_weights=*/false, /*allow_nax_mode=*/1);
     eng->use_metal4 = eng->stream->using_metal4();
 
     // Build lossless Q3 full-vocab `lm_head` draft shadow (~336 MiB, ~4 ms on GPU at boot)

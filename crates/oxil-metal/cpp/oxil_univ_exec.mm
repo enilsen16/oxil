@@ -185,9 +185,9 @@ void UnivEngineImpl::run_target_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(m) * 4ULL);
 
     const bool has_bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_nax_pre_base = stream->using_metal4() && oxil_attn_nax_prefill_ok() &&
+    const bool use_nax_pre_base = stream->nax_enabled() && oxil_attn_nax_prefill_ok() &&
         (head_dim == 128u || head_dim == 256u) && !tree_active && m >= 16u && m * gqa >= 32u;
-    const bool use_nax_dec_base = stream->using_metal4() && oxil_attn_nax_decode_ok() &&
+    const bool use_nax_dec_base = stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
         (head_dim == 128u || head_dim == 256u) && !use_nax_pre_base && !tree_active && m >= 2u && m * gqa >= 8u;
     const bool use_q_kvh = use_nax_pre_base && num_kv_heads > 1u;
     const BufRef q_kvh_buf = use_q_kvh ? arena->alloc_scratch(std::uint64_t(m) * q_dim * 2ULL) : q_buf;
@@ -207,7 +207,7 @@ void UnivEngineImpl::run_target_forward(
     const BufRef* px_ptr = (emit_pre_mode != 0u) ? &x_mma : nullptr;
     const BufRef* pu_ptr = (emit_pre_mode != 0u) ? &x_unscale : nullptr;
 
-    const bool use_a8_nax = stream->using_metal4() &&
+    const bool use_a8_nax = stream->nax_enabled() &&
         oxil_a8_nax_prefill_enabled(m, static_cast<std::uint32_t>(I), static_cast<std::uint32_t>(H),
             num_layers > 0u ? layers[0].gate_proj.bits : 0u,
             num_layers > 0u ? layers[0].gate_proj.gs : 64u,

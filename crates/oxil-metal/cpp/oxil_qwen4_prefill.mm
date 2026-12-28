@@ -413,7 +413,7 @@ void encode_q4_linear_prefill(
   const std::uint32_t n = lin.out_features, k = lin.in_features;
   const std::uint32_t flags = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u) | (y_is_f16 ? 4u : 0u);
   const BufRef w{lin.w_buf, lin.w_off, 0};
-  if (stream.using_metal4() && lin.bits > 0u &&
+  if (stream.nax_enabled() && lin.bits > 0u &&
       oxil_a8_nax_prefill_enabled(m, n, k, lin.bits, lin.group_size, lin.w_off)) {
     if (!reuse_a8) {
       encode_quantize_x_i8_blk64(stream, x, tmp.a8_x, tmp.a8_sc, tmp.a8_sum, m, k, x_is_f16);
@@ -460,7 +460,7 @@ void encode_q4_linear_parts_prefill(
   const bool wants_t16 = qgemm_wants_a9_table16(m);
   for (const auto& p : parts) {
     total_n += p.out_features;
-    if (stream.using_metal4() && p.bits > 0u &&
+    if (stream.nax_enabled() && p.bits > 0u &&
         oxil_a8_nax_prefill_enabled(m, p.out_features, p.in_features, p.bits, p.group_size, p.w_off)) {
       any_a8 = true;
     } else {

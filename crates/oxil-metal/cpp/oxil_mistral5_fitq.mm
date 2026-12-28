@@ -366,7 +366,7 @@ void m5_encode_fitq_moe_routed_tail(
   const bool small_rot1 = ((e.moe_latent_dim % 512u) != 0u);
 
   const bool std_hw = (((e.moe_latent_dim >> 4u) & 31u) == 16u) && (((e.moe_inter_dim >> 4u) & 31u) == 0u);
-  const bool use_nax = use_mma && s.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const bool use_nax = use_mma && s.nax_enabled();
   const bool use_flat = use_nax || use_mma;
   const std::uint32_t exec_tg = use_nax ? 128u : 256u;
   const bool use_dual = (!use_mma && std_hw && T >= 2u);

@@ -76,19 +76,19 @@ void encode_qgemm_impl(
   // 8-bit), at `M = 5..8` for 8-bit, and at `M = 5..8` for small-`N` 4-/5-bit.
   const bool skinny_wins = (m >= 3u && m <= 4u && (bits == 4u || bits == 5u || bits == 8u))
       || (m >= 5u && m <= 8u && (bits == 8u || ((bits == 4u || bits == 5u) && n <= 2048u)));
-  if (!legacy && variant == 0u && stream.using_metal4() && ctx.caps().has_metal4_nax && skinny_wins
+  if (!legacy && variant == 0u && stream.nax_enabled() && skinny_wins
       && k >= kQgemmRoutedMinK && prefix_rows == 0u && (w.offset % ((bits == 5u) ? 4u : 8u)) == 0u
       && (x.offset % 8u) == 0u && qgemm_skinny_eligible(m, k, bits, gs)) {
     encode_qgemm_skinny(stream, x, w, s, b, y, params);
     return;
   }
 
-  if (!legacy && variant == 0u && stream.using_metal4() && ctx.caps().has_metal4_nax &&
+  if (!legacy && variant == 0u && stream.nax_enabled() &&
       m >= 3u && nax_ok) {
     if (try_encode_qgemm_nax_fast(stream, x, w, s, b, y, params)) return;
   }
 
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u &&
+  if (stream.nax_enabled() && variant == 0u &&
       (m >= 3u || (m == 2u && (legacy || !fast_qmv_m2))) && nax_ok) {
     if (try_encode_qgemm_nax_or_a9(stream, arena, x, w, s, b, y, params, prescaled_x, prescaled_unscale)) return;
   }
@@ -229,7 +229,7 @@ void encode_dense_bf16_auto(
   }
   const bool x_f16 = ((dtype_flags & 1u) != 0u);
   const bool w_f16 = ((dtype_flags & 2u) != 0u);
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax && m >= 3 && n >= 1024u &&
+  if (stream.nax_enabled() && m >= 3 && n >= 1024u &&
       x_f16 == w_f16 && (k % 64u) == 0u && (w.offset % 16u) == 0u) {
     const std::uint32_t d_i = (m <= 8u) ? 0u : ((m <= 16u) ? 1u : ((m <= 32u) ? 2u : 3u));
     const std::uint32_t tm = (d_i == 0u) ? 8u : ((d_i == 1u) ? 16u : ((d_i == 2u) ? 32u : 64u));
@@ -319,7 +319,7 @@ void encode_lm_head_argmax_impl(
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2); stream.set_buffer(b, 3);
     stream.set_buffer(tile_vals, 4); stream.set_buffer(tile_ids, 5); stream.set_bytes(&params, sizeof(params), 6);
     stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake((fast_qmv && m == 1u) ? 64u : 128u, 1, 1));
-  } else if (stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+  } else if (stream.nax_enabled() &&
              variant != 8u &&
              (bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u) &&
              (gs == 32u || gs == 64u || gs == 128u || gs == 256u) && (k % 64u) == 0u &&

@@ -149,10 +149,10 @@ OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
   if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
       ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
-    if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true);
+    if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
     return *kick_m4;
   }
-  if (!kick_m3) kick_m3 = std::make_unique<OxilCommandStream>(false);
+  if (!kick_m3) kick_m3 = std::make_unique<OxilCommandStream>(false, true, 1);
   return *kick_m3;
 }
 
@@ -160,25 +160,25 @@ OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
   if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
       ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
-    if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true);
+    if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
     return *body_m4;
   }
-  if (!body_m3) body_m3 = std::make_unique<OxilCommandStream>(false);
+  if (!body_m3) body_m3 = std::make_unique<OxilCommandStream>(false, true, 1);
   return *body_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m3() {
-  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false, false);
+  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false, false, 1);
   return *commit_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
-  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true, false);
+  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true, false, 1);
   return *commit_m4;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
-  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true, false);
+  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true, false, 1);
   return *taps_m4;
 }
 

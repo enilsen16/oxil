@@ -21,13 +21,17 @@ namespace oxil::metal {
 // and Metal 4 (MTL4CommandBuffer + MTL4ArgumentTable + 256 KiB double-buffered UniformRing).
 class OxilCommandStream {
  public:
-  explicit OxilCommandStream(bool prefer_metal4 = false, bool attach_weights = true);
+  // `allow_nax_mode`: -1 follows `prefer_metal4` (preserves M3-vs-NAX parity tests),
+  // 0 disables NAX, 1 keeps Apple10+ NAX active even on Metal 3 queue fallback.
+  explicit OxilCommandStream(
+      bool prefer_metal4 = false, bool attach_weights = true, int allow_nax_mode = -1);
   ~OxilCommandStream();
 
   OxilCommandStream(const OxilCommandStream&) = delete;
   OxilCommandStream& operator=(const OxilCommandStream&) = delete;
 
   bool using_metal4() const noexcept { return use_m4_; }
+  bool nax_enabled() const noexcept { return allow_nax_; }
   bool attaches_weights() const noexcept { return attach_weights_; }
 
   // Begins a new command buffer + concurrent compute encoder (`retained=true` retains bound buffers for async CBs;
@@ -111,6 +115,7 @@ class OxilCommandStream {
   void retire_m4_resources();
 
   bool use_m4_ = false;
+  bool allow_nax_ = false;
   bool attach_weights_ = true;
   bool cb_open_ = false;
   bool committed_pending_ = false;

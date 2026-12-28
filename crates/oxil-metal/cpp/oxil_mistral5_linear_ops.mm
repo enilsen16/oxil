@@ -294,7 +294,7 @@ void m5_encode_linear(
   }
 
   // Tier 2B Apple10/M5 Register-Direct NAX (`TM in {8, 16, 32}`, 0 B weight/act SRAM) for T = 3..32!
-  if (s.using_metal4() && oxil_nax_reg_available() && T >= 3u && T <= 32u &&
+  if (s.nax_enabled() && oxil_nax_reg_available() && T >= 3u && T <= 32u &&
       (lin.in_dim % 64u) == 0u && lin.format <= 3u && (lin.format != 0u || (lin.w_off % 16u) == 0u)) {
     const M5LinearRegDesc rd{
         mk_buf(lin.w_buf, lin.w_off),
@@ -309,7 +309,7 @@ void m5_encode_linear(
   // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`TM in {8, 16, 32, 64}` for T >= 5).
   // `T <= 4` (MTP verify & small decode) stays on zero-SRAM-round-trip `gemv_t4`!
   const bool use_nax =
-      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+      s.nax_enabled() &&
       T >= 5u && (lin.in_dim % 64u) == 0u && psos.bf16_gemm_nax != nil &&
       (lin.format != 0u || (lin.w_off % 16u) == 0u);
   if (use_nax) {

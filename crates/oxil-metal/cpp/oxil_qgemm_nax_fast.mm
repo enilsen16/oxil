@@ -95,7 +95,7 @@ bool try_encode_qgemm_nax_fast(
     OxilCommandStream& stream,
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
     const QgemmParams& params) {
-  if (nax_fast_disabled() || !stream.using_metal4() || !OxilContext::instance().caps().has_metal4_nax) {
+  if (nax_fast_disabled() || !stream.nax_enabled()) {
     return false;
   }
   const int bi = fast_bits_idx(params.bits);
@@ -136,7 +136,7 @@ bool try_encode_qgemm_swiglu_nax_fast(
     const BufRef& wg, const BufRef& sg, const BufRef& bg,
     const BufRef& wu, const BufRef& su, const BufRef& bu,
     const BufRef& y, const QgemmParams& params) {
-  if (nax_fast_disabled() || !stream.using_metal4() || !OxilContext::instance().caps().has_metal4_nax) {
+  if (nax_fast_disabled() || !stream.nax_enabled()) {
     return false;
   }
   if ((params.flags & 1u) != 0u || fast_bits_idx(params.bits) < 0) return false;
@@ -168,7 +168,7 @@ bool try_encode_qgemm_multi4_nax_fast(
     OxilCommandStream& stream, const BufRef& x, const QgemmMulti4Target targets[4],
     std::uint32_t m, std::uint32_t k, std::uint32_t bits, std::uint32_t gs,
     std::uint32_t dtype_flags) {
-  if (nax_fast_disabled() || !stream.using_metal4() || !OxilContext::instance().caps().has_metal4_nax) {
+  if (nax_fast_disabled() || !stream.nax_enabled()) {
     return false;
   }
   if (bits != 4u || (dtype_flags & 1u) != 0u || m < 5u || m > 16u || (k % 64u) != 0u || (k % gs) != 0u) {
@@ -210,7 +210,7 @@ std::uint32_t try_encode_lm_head_argmax_nax_fast(
     OxilCommandStream& stream,
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b,
     const BufRef& tile_vals, const BufRef& tile_ids, const QgemmParams& params) {
-  if (nax_fast_disabled() || !stream.using_metal4() || !OxilContext::instance().caps().has_metal4_nax) {
+  if (nax_fast_disabled() || !stream.nax_enabled()) {
     return 0u;
   }
   if ((params.flags & 1u) != 0u || fast_bits_idx(params.bits) < 0 || params.M < 3u) return 0u;

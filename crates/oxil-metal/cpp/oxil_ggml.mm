@@ -307,9 +307,7 @@ void m5_encode_ggml_linear(
     float clamp_scale) {
   const std::uint32_t ggml_type = lin.meta;
   const auto& tp = m5_ggml_type_psos(ggml_type);
-  const bool use_nax_tile =
-      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
-      psos.bf16_gemm_nax != nil;
+  const bool use_nax_tile = s.nax_enabled() && psos.bf16_gemm_nax != nil;
   // Fused on-the-fly MMA (`BM=32, BN=64`) wins big (-22% to -27%) for `T in 8..=192` (1..6 M-tiles:
   // eliminates 24 MiB BF16 DRAM round-trip, `scatter_cols`, and shared-tile barriers so Q/K/V/Gate
   // run concurrently). For `T > 192` (e.g. T=512..1024 cold prefill), dequantizing `W` once into

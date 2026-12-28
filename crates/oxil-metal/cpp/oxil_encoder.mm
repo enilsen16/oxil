@@ -31,9 +31,12 @@ bool m4_feedback_enabled() {
 }
 }  // namespace
 
-OxilCommandStream::OxilCommandStream(bool prefer_metal4, bool attach_weights)
+OxilCommandStream::OxilCommandStream(
+    bool prefer_metal4, bool attach_weights, int allow_nax_mode)
     : attach_weights_(attach_weights) {
   auto& ctx = OxilContext::instance();
+  allow_nax_ = ctx.caps().has_metal4_nax &&
+               ((allow_nax_mode < 0) ? prefer_metal4 : (allow_nax_mode > 0));
   // Fail-fast demotion: once the process is poisoned by a confirmed GPU-wait timeout, every new
   // stream constructs with `prefer_metal4 = false` (the independent `queue_m3_` path).
   if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&

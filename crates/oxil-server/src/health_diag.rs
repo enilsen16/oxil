@@ -366,14 +366,12 @@ pub fn m5_health_payload(
     batch: &crate::mistral5_batch::M5BatchStats,
 ) -> serde_json::Value {
     let poisoned = oxil_backend::oxil_metal::m4_poisoned();
-    let backend = if model.used_metal4() && !poisoned {
-        if oxil_metal::probe_caps().has_metal4_nax {
-            "direct-metal4-nax"
-        } else {
-            "direct-metal4"
-        }
-    } else {
-        "direct-metal3"
+    let has_nax = oxil_metal::probe_caps().has_metal4_nax;
+    let backend = match (model.used_metal4() && !poisoned, has_nax) {
+        (true, true) => "direct-metal4-nax",
+        (true, false) => "direct-metal4",
+        (false, true) => "direct-metal3-nax",
+        (false, false) => "direct-metal3",
     };
     let vmode = match model.vision_mode() {
         Some(oxil_models::ResolvedVisionMode::Eager) => "eager",
@@ -422,7 +420,7 @@ pub fn m5_health_payload(
         "architecture": "mistral5_nemochonk",
         "model_format": model_format,
         "decode_backend": backend,
-        "nax_active": backend == "direct-metal4-nax",
+        "nax_active": backend.contains("nax"),
         "mtp_loaded": model.mtp_enabled(),
         "vision_loaded": model.vision_loaded(),
         "vision_mode": vmode,
@@ -567,7 +565,12 @@ pub fn univ_health_payload(
     batch: crate::univ_batch::UnivBatchStats,
 ) -> serde_json::Value {
     let (decode_backend, fb) = if oxil_backend::oxil_metal::m4_poisoned() {
-        ("direct-metal3", "metal4_poisoned")
+        let tag = if oxil_metal::probe_caps().has_metal4_nax {
+            "direct-metal3-nax"
+        } else {
+            "direct-metal3"
+        };
+        (tag, "metal4_poisoned")
     } else {
         (
             state.decode_backend.as_str(),

@@ -322,8 +322,7 @@ void encode_univ_ggml_linear(
     const BufRef* prescaled_unscale) {
   const std::uint32_t gt = lin.ggml_type;
   const auto& tp = m5_ggml_type_psos(gt);
-  const bool use_nax_tile =
-      stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const bool use_nax_tile = stream.nax_enabled();
   const bool use_fused_mma =
       !use_nax_tile && !univ_ggml_fused_gemm_disabled() &&
       (m >= 8u) && (m <= 192u) && ((lin.cols % 64u) == 0u) && (tp.gemm_mma != nil);
