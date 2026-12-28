@@ -26,32 +26,34 @@ namespace oxil::metal {
 
 void OxilCommandStream::retire_m4_resources() {
 #if OXIL_HAS_METAL4_SDK
-  OxilContext::RetiredM4Submission retired;
-  retired.cb = cb_m4_;
-  retired.alloc0 = alloc_m4_[0];
-  retired.alloc1 = alloc_m4_[1];
-  retired.ring0 = uniform_ring_[0];
-  retired.ring1 = uniform_ring_[1];
-  retired.event = event_m4_;
-  retired.arg_table = arg_table_;
-  retired.fb_handler = fb_handler_m4_;
-  if (fb_m4_) retired.feedback_state = std::static_pointer_cast<void>(fb_m4_);
-  if (retired.cb || retired.alloc0 || retired.alloc1 || retired.ring0 || retired.ring1 ||
-      retired.event || retired.arg_table || retired.fb_handler) {
-    // Quarantine law: never ARC-release (or reset) handles a dead submission may still reference.
-    OxilContext::instance().retire_m4_resources(std::move(retired));
+  if (@available(macOS 26.0, *)) {
+    OxilContext::RetiredM4Submission retired;
+    retired.cb = cb_m4_;
+    retired.alloc0 = alloc_m4_[0];
+    retired.alloc1 = alloc_m4_[1];
+    retired.ring0 = uniform_ring_[0];
+    retired.ring1 = uniform_ring_[1];
+    retired.event = event_m4_;
+    retired.arg_table = arg_table_;
+    retired.fb_handler = fb_handler_m4_;
+    if (fb_m4_) retired.feedback_state = std::static_pointer_cast<void>(fb_m4_);
+    if (retired.cb || retired.alloc0 || retired.alloc1 || retired.ring0 || retired.ring1 ||
+        retired.event || retired.arg_table || retired.fb_handler) {
+      // Quarantine law: never ARC-release (or reset) handles a dead submission may still reference.
+      OxilContext::instance().retire_m4_resources(std::move(retired));
+    }
+    cb_m4_ = nil;
+    alloc_m4_[0] = nil;
+    alloc_m4_[1] = nil;
+    uniform_ring_[0] = nil;
+    uniform_ring_[1] = nil;
+    event_m4_ = nil;
+    arg_table_ = nil;
+    fb_handler_m4_ = nil;
+    fb_m4_.reset();
+    event_val_ = 0;
+    uniform_cursor_ = 0;
   }
-  cb_m4_ = nil;
-  alloc_m4_[0] = nil;
-  alloc_m4_[1] = nil;
-  uniform_ring_[0] = nil;
-  uniform_ring_[1] = nil;
-  event_m4_ = nil;
-  arg_table_ = nil;
-  fb_handler_m4_ = nil;
-  fb_m4_.reset();
-  event_val_ = 0;
-  uniform_cursor_ = 0;
 #endif
 }
 

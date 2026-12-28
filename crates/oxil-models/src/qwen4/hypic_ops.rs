@@ -326,7 +326,7 @@ impl Qwen4MoeModel {
                 if ple_idx == Some(layer_idx) {
                     if snap.override_ple_history.is_some() {
                         gdn.ple_conv_state =
-                            snap.override_ple_conv.as_ref().map(&cast_act).transpose()?;
+                            snap.override_ple_conv.as_ref().map(cast_act).transpose()?;
                         if let Some(h) = snap.override_ple_history.as_ref() {
                             gdn.ple_token_history.clone_from(h);
                         }
@@ -335,7 +335,7 @@ impl Qwen4MoeModel {
                             .gdn
                             .ple_conv_state_end
                             .as_ref()
-                            .map(&cast_act)
+                            .map(cast_act)
                             .transpose()?;
                         gdn.ple_token_history
                             .clone_from(&entry.gdn.ple_token_history_end);
