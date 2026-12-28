@@ -250,9 +250,13 @@ fn map_layer_tail(prefix: &str, tail: &str, allow_vlm_names: bool) -> Option<Str
         "mlp_input.query" => "mlp_input.query".to_owned(),
         "post_attention_convolution.conv1d.weight"
         | "post_attention_convolution.conv.weight"
+        | "attn_sconv.conv1d.weight"
+        | "attn_sconv.conv.weight"
         | "attn_sconv.weight" => "attn_conv".to_owned(),
         "post_mlp_convolution.conv1d.weight"
         | "post_mlp_convolution.conv.weight"
+        | "mlp_sconv.conv1d.weight"
+        | "mlp_sconv.conv.weight"
         | "mlp_sconv.weight" => "mlp_conv".to_owned(),
         "mlp.gate.weight" | "mlp.gate_weight" => "mlp.gate.weight".to_owned(),
         "mlp.gate.e_score_correction_bias" | "mlp.e_score_correction_bias" => {

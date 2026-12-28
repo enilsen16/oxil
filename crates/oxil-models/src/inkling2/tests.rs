@@ -134,6 +134,8 @@ fn normalizes_all_three_inkling_layouts() -> Result<(), crate::ModelError> {
 
     let mlx_vlm_keys = vec![
         "language_model.model.layers.0.self_attn.q_proj.weight".to_owned(),
+        "language_model.model.layers.0.attn_sconv.conv.weight".to_owned(),
+        "language_model.model.layers.0.mlp_sconv.conv.weight".to_owned(),
         "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight".to_owned(),
         "language_model.model.layers.0.mlp.gate_weight".to_owned(),
         "language_model.model.message_queries".to_owned(),
@@ -142,6 +144,8 @@ fn normalizes_all_three_inkling_layouts() -> Result<(), crate::ModelError> {
     let keys = NormalizedKeys::build(&mlx_vlm_keys, &text)?;
     assert_eq!(keys.layout, InklingLayout::MlxVlm);
     assert!(keys.contains("model.layers.0.attn.q_proj.weight"));
+    assert!(keys.contains("model.layers.0.attn_conv"));
+    assert!(keys.contains("model.layers.0.mlp_conv"));
     assert!(keys.contains("model.layers.0.mlp.experts.gate_proj.weight"));
     assert!(keys.contains("model.layers.0.mlp.gate.weight"));
     assert!(keys.contains("model.message_queries"));
