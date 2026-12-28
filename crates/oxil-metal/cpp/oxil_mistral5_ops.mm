@@ -83,21 +83,40 @@ M5ScratchLayout compute_scratch_layout(
   const std::size_t sk = (is_batch_decode || T < 16u) ? 16u : 1u;
   const std::size_t dsa_q_dim = std::size_t(e.n_heads) * e.head_dim;
   const std::size_t moe_lat_all = std::size_t(e.moe_top_k) * e.moe_latent_dim;
-  L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u));
+  const std::size_t idx_q_bytes = std::size_t(T) * e.dsa_idx_heads * e.dsa_idx_dim * 2u;
+  const std::size_t ffn_wide = std::max<std::size_t>(e.hidden_dim, e.moe_inter_dim);
+  const std::size_t moe_tile_desc_b = (std::size_t(T) * e.moe_top_k + e.moe_num_experts) * 8u;
+  const std::size_t moe_tile_slots_b = std::size_t(T) * e.moe_top_k * 4u;
+  const std::size_t gdp_out_b = std::size_t(T) * std::max<std::size_t>(4096u, H * 64u) * 2u;
+  L.ws0 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u),
+      std::size_t(T) * e.moe_latent_dim * 2u));
   L.ws1 = alloc(std::max<std::size_t>(
-      std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * e.hidden_dim * 2u),
+      std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * ffn_wide * 2u),
       std::max<std::size_t>(std::size_t(T) * moe_lat_all * 2u, std::size_t(T) * dsa_q_dim * 2u)));
   L.ws2 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.moe_top_k * e.moe_inter_dim * 2u));
   L.ws3 = alloc(std::max<std::size_t>(std::size_t(T) * H * 64u * 2u, std::size_t(T) * D * 2u));
-  L.ws4 = alloc(std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u));
+  L.ws4 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u),
+      idx_q_bytes));
   L.ws5 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 2u, std::size_t(T) * e.moe_num_experts * 4u));
-  L.ws6 = alloc(std::size_t(T) * H * 128u * 2u);
-  L.ws7 = alloc(std::size_t(T) * H * HH * 128u * 2u);
-  L.ws8 = alloc(std::size_t(T) * H * HH * 64u * 2u);
-  L.ws9 = alloc(std::max<std::size_t>(std::size_t(T) * e.dsa_topk * 4u, std::size_t(T) * H * 4u));
-  L.ws10 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * e.head_dim * 4u, std::size_t(T) * H * HH * 4u));
-  L.ws11 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
-  L.ws12 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
+  L.ws6 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * e.dsa_idx_dim * 2u));
+  L.ws7 = alloc(std::max<std::size_t>(
+      std::size_t(T) * H * HH * 128u * 2u,
+      std::max<std::size_t>(std::size_t(T) * e.moe_latent_dim * 2u, std::size_t(T) * e.dsa_idx_heads * 2u)));
+  L.ws8 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.dsa_idx_heads * 4u));
+  L.ws9 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.dsa_topk * 4u, std::size_t(T) * H * 4u),
+      moe_tile_slots_b));
+  L.ws10 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * e.head_dim * 4u, std::size_t(T) * H * HH * 4u),
+      moe_tile_slots_b));
+  L.ws11 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, gdp_out_b),
+      moe_tile_desc_b));
+  L.ws12 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, gdp_out_b),
+      moe_tile_slots_b));
   // Compact active-expert dedup tables (used for T = 2..15 & FITQ single||multi / Batching).
   // `dedup_eids` holds `[0..512)` combined/single + `[512..1024)` multi; `dedup_offs` holds
   // `[0..513)` + `[576..1089)`; `dedup_ind` holds 8 x 16-byte aligned indirect dispatch args.

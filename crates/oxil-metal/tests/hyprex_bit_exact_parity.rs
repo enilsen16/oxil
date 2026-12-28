@@ -747,3 +747,209 @@ fn hyprex_fitq_oqh_v2_bit_exact_0ulp_parity_all_paths() -> Result<(), Box<dyn st
 fn hyprex_metal3_fallback_bit_exact_0ulp_parity() -> Result<(), Box<dyn std::error::Error>> {
     verify_format_bit_exact("mxfp4_m3", 0, true)
 }
+
+/// Synthetic Mistral 5 Flash 422B (`NemoChonk-Flash-422B-A24B-Preview`) geometry test:
+/// - `n_heads = 32` (vs 16 on Nano)
+/// - `gdp_heads = 40` (vs 24 on Nano)
+/// - `dsa_idx_heads = 8` (vs 4 on Nano), `has_indexer = true`, `use_sparse = true`, `dsa_topk = 8`
+///   (`T=20 > topk=8` exercises BOTH `dsa_idx_scores_mma` AND `dsa_idx_scores` with 8 heads!)
+/// - `moe_latent_dim = 1536` (> 1024, exercises `r_s[2048]` in `moe_w2_reduce_rmsnorm`)
+/// - `moe_bias_on_score = false` (`router_bias_space = "logit"`)
+///
+/// Verified 0-ULP bit-exact between full-RAM and HYPREX 2-stream async!
+#[test]
+fn mistral5_flash_422b_geometry_0ulp_parity_with_hyprex() -> Result<(), Box<dyn std::error::Error>>
+{
+    const DIM: u32 = 512;
+    const VOCAB: u32 = 64;
+    const NUM_RES: u32 = 3;
+    const GDP_HEADS: u32 = 40;
+    const GDP_HH: u32 = 3;
+    const N_HEADS: u32 = 32;
+    const HEAD_DIM: u32 = 256;
+    const DSA_IDX_HEADS: u32 = 8;
+    const DSA_IDX_DIM: u32 = 128;
+    const DSA_TOPK: u32 = 8;
+    const NUM_EXPERTS: u32 = 16;
+    const TOP_K: u32 = 4;
+    const LAT: u32 = 1536;
+    const INTER: u32 = 512;
+
+    let _lk = ENV_LOCK.lock().map_err(|_| "env lock poisoned")?;
+
+    let mut sb = ShardBuilder::new(0xF1A5_422B_u64);
+    let tok_embeddings = sb.push_bf16_vec((VOCAB * DIM) as usize, 0.2, 0.0);
+    let wide_readout_logit = sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0);
+    let final_norm = sb.push_bf16_vec(DIM as usize, 0.05, 1.0);
+    let lm_head = sb.push_bf16_linear(VOCAB, DIM, 0.05);
+
+    let mut blocks = Vec::with_capacity(4);
+    for bi in 0..4u32 {
+        let is_dsa = (bi % 2) == 1;
+        let mut bd = M5BlockDesc {
+            block_idx: bi,
+            is_dsa,
+            ffn_kind: 2,
+            use_sparse: is_dsa,
+            has_indexer: is_dsa,
+            attn_read_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            attn_write_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            attn_ret_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            attn_norm: sb.push_bf16_vec(DIM as usize, 0.05, 1.0),
+            ffn_read_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            ffn_write_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            ffn_ret_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            ffn_norm: sb.push_bf16_vec(DIM as usize, 0.05, 1.0),
+            shortcut_read_logit: sb.push_bf16_vec(NUM_RES as usize, 0.2, 0.0),
+            shortcut_norm: sb.push_bf16_vec(DIM as usize, 0.05, 1.0),
+            moe_gate: sb.push_bf16_linear(NUM_EXPERTS, DIM, 0.2),
+            moe_router_bias: sb.push_f32_vec(NUM_EXPERTS as usize, 0.15),
+            moe_down: sb.push_bf16_linear(LAT, DIM, 0.03),
+            moe_up: sb.push_bf16_linear(DIM, LAT, 0.03),
+            moe_latent_norm: sb.push_bf16_vec(LAT as usize, 0.05, 1.0),
+            shared_w1: sb.push_bf16_linear(INTER, DIM, 0.04),
+            shared_w2: sb.push_bf16_linear(DIM, INTER, 0.04),
+            expert_format: 0,
+            expert_meta: 0,
+            ..M5BlockDesc::default()
+        };
+        if is_dsa {
+            bd.dsa_wq = sb.push_bf16_linear(N_HEADS * HEAD_DIM, DIM, 0.03);
+            bd.dsa_wk = sb.push_bf16_linear(HEAD_DIM, DIM, 0.03);
+            bd.dsa_wv = sb.push_bf16_linear(HEAD_DIM, DIM, 0.03);
+            bd.dsa_wo = sb.push_bf16_linear(DIM, N_HEADS * HEAD_DIM, 0.03);
+            bd.idx_q_ln_w = sb.push_bf16_vec(DIM as usize, 0.05, 1.0);
+            bd.idx_q_ln_b = sb.push_bf16_vec(DIM as usize, 0.02, 0.0);
+            bd.idx_k_ln_w = sb.push_bf16_vec(DSA_IDX_DIM as usize, 0.05, 1.0);
+            bd.idx_k_ln_b = sb.push_bf16_vec(DSA_IDX_DIM as usize, 0.02, 0.0);
+            bd.idx_wq_b = sb.push_bf16_linear(DSA_IDX_HEADS * DSA_IDX_DIM, DIM, 0.04);
+            bd.idx_wk = sb.push_bf16_linear(DSA_IDX_DIM, DIM, 0.04);
+            bd.idx_w_proj = sb.push_bf16_linear(DSA_IDX_HEADS, DIM, 0.05);
+        } else {
+            bd.gdp_wq = sb.push_bf16_linear(GDP_HEADS * 128, DIM, 0.03);
+            bd.gdp_wk = sb.push_bf16_linear(GDP_HEADS * GDP_HH * 128, DIM, 0.03);
+            bd.gdp_wv = sb.push_bf16_linear(GDP_HEADS * GDP_HH * 64, DIM, 0.03);
+            bd.gdp_wo_gate = sb.push_bf16_linear(GDP_HEADS * 64, DIM, 0.03);
+            bd.gdp_w_decay = sb.push_bf16_linear(GDP_HEADS, DIM, 0.03);
+            bd.gdp_w_beta = sb.push_bf16_linear(GDP_HEADS * GDP_HH, DIM, 0.03);
+            bd.gdp_wo = sb.push_bf16_linear(DIM, GDP_HEADS * 64, 0.03);
+            bd.gdp_q_conv = sb.push_bf16_vec((GDP_HEADS * 128 * 4) as usize, 0.05, 0.25);
+            bd.gdp_k_conv = sb.push_bf16_vec((GDP_HEADS * GDP_HH * 128 * 4) as usize, 0.05, 0.25);
+            bd.gdp_v_conv = sb.push_bf16_vec((GDP_HEADS * GDP_HH * 64 * 4) as usize, 0.05, 0.25);
+            bd.gdp_a_log = sb.push_bf16_vec(GDP_HEADS as usize, 0.1, -1.0);
+            bd.gdp_dt_bias = sb.push_bf16_vec(GDP_HEADS as usize, 0.1, 0.0);
+            bd.gdp_o_norm = sb.push_bf16_vec((GDP_HEADS * 64) as usize, 0.05, 1.0);
+        }
+        let mut experts = Vec::with_capacity(NUM_EXPERTS as usize);
+        for _ in 0..NUM_EXPERTS {
+            experts.push(sb.push_mxfp4_expert(INTER as usize, LAT as usize));
+        }
+        bd.experts = experts;
+        blocks.push(bd);
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "oxil_m5_flash_422b_geom_{}.bin",
+        std::process::id()
+    ));
+    let mut f = File::create(&path)?;
+    f.write_all(&sb.buf)?;
+    f.sync_all()?;
+    let _tmp = TempShard { path: path.clone() };
+
+    let init = M5EngineInitDesc {
+        shard_paths: vec![path.to_string_lossy().into_owned()],
+        dim: DIM,
+        hidden_dim: INTER,
+        vocab_size: VOCAB,
+        n_heads: N_HEADS,
+        head_dim: HEAD_DIM,
+        num_residuals: NUM_RES,
+        gdp_heads: GDP_HEADS,
+        gdp_num_householder: GDP_HH,
+        dsa_topk: DSA_TOPK,
+        dsa_idx_heads: DSA_IDX_HEADS,
+        dsa_idx_dim: DSA_IDX_DIM,
+        moe_num_experts: NUM_EXPERTS,
+        moe_top_k: TOP_K,
+        moe_latent_dim: LAT,
+        moe_inter_dim: INTER,
+        kv_mode: 0,
+        has_gdp_lower_bound: true,
+        gdp_lower_bound: -20.0,
+        moe_bias_on_score: false, // Flash 422B uses router_bias_space = "logit"
+        quantize_trunk_fp8: false,
+        norm_eps: 1e-5,
+        dsa_ln_eps: 1e-6,
+        relu2_clamp: 16.0,
+        wide_max_forget: 0.1,
+        moe_routed_scale: 3.16,
+        tok_embeddings,
+        tok_emb_scales: M5TensorRef::default(),
+        tok_emb_biases: M5TensorRef::default(),
+        tok_emb_bits: 0,
+        tok_emb_gs: 64,
+        tok_emb_sb_f16: false,
+        wide_readout_logit,
+        final_norm,
+        lm_head,
+        blocks,
+        mtp: M5MtpDesc::default(),
+    };
+
+    let vocab = VOCAB as usize;
+    let ref_out = {
+        let _env = EnvGuard::set(&[
+            ("OXIL_HYPREX_BUDGET_GB", None),
+            ("OXIL_HYPREX_BUDGET_MB", None),
+            ("OXIL_HYPREX_PINNED_LAYERS", None),
+            ("OXIL_HYPREX_ARENA_SLOTS", None),
+            ("OXIL_HYPREX_SLAB_KB", None),
+            ("OXIL_NO_HYPREX", None),
+            ("OXIL_M5_FORCE_METAL3", None),
+        ]);
+        let eng = Mistral5MetalEngine::create(&init)?;
+        assert!(!eng.hyprex_stats()?.active);
+        run_workload(&eng, vocab)?
+    };
+    let hyprex_out = {
+        let _env = EnvGuard::set(&[
+            ("OXIL_HYPREX_PINNED_LAYERS", Some("1")),
+            ("OXIL_HYPREX_ARENA_SLOTS", Some("18")),
+            ("OXIL_HYPREX_SLAB_KB", Some("4096")),
+            ("OXIL_NO_HYPREX", None),
+            ("OXIL_M5_FORCE_METAL3", None),
+        ]);
+        let eng = Mistral5MetalEngine::create(&init)?;
+        let out = run_workload(&eng, vocab)?;
+        let st = eng.hyprex_stats()?;
+        assert!(st.active && st.hits > 0 && st.misses > 0 && st.prefill_bypass_loads > 0);
+        out
+    };
+    assert_bit_exact(
+        "flash422b_prefill_T20",
+        &ref_out.prefill,
+        &hyprex_out.prefill,
+    );
+    for (step, (a, b)) in ref_out
+        .decode
+        .iter()
+        .zip(hyprex_out.decode.iter())
+        .enumerate()
+    {
+        assert_bit_exact(&format!("flash422b_decode_{step}"), a, b);
+    }
+    assert_bit_exact("flash422b_verify_T4", &ref_out.verify, &hyprex_out.verify);
+    assert_bit_exact("flash422b_batch_B2", &ref_out.batch, &hyprex_out.batch);
+    assert_bit_exact(
+        "flash422b_batch_mtp_B4L4",
+        &ref_out.batch_mtp,
+        &hyprex_out.batch_mtp,
+    );
+    assert_bit_exact(
+        "flash422b_post_prefill_T20",
+        &ref_out.post_prefill,
+        &hyprex_out.post_prefill,
+    );
+    Ok(())
+}

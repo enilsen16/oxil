@@ -7,8 +7,8 @@
 namespace oxil::metal {
 
 // Hardware `simdgroup_matrix` MMA-tiled Lightning Indexer scorer for Mistral 5 DSA prefill (`T >= 8`):
-// Computes `score(t, j) = sum_{h=0..3} w[t, h] * max(0, dot(q[t, h], k_fp8[j]) * k_sc[j])`
-// across `BM = 16` query tokens x `BN = 32` keys x `BK = 128` dims per TG:
+// Computes `score(t, j) = sum_{h=0..idx_heads-1} w[t, h] * max(0, dot(q[t, h], k_fp8[j]) * k_sc[j])`
+// across `BM = 16` query tokens x `BN = 32` keys x `BK = 128` dims per TG (Nano 4h & Flash 8h):
 // - 4x fewer DRAM loads of `idx_k_cache` than scalar `nt = 4`
 // - 8x higher tensor-core FLOPS via `simdgroup_half8x8` (exact for FP8 E4M3 keys!)
 // - Early causal-triangle exit skips 50% of all tiles during long-context prefill!
@@ -70,7 +70,7 @@ kernel void oxil_m5_dsa_idx_scores_mma(
   threadgroup half Qs[16][136];
   threadgroup float Cs[16][32];
   threadgroup float k_sc[32];
-  threadgroup float ws[16][4];
+  threadgroup float ws[16];
 
   // Load 32 FP8 keys once into `Ks[32][128]` (exact in FP16 without pre-scaling -> zero overflow!).
   for (uint idx = tid; idx < 1024u; idx += 128u) {
@@ -89,24 +89,25 @@ kernel void oxil_m5_dsa_idx_scores_mma(
       if (v4 == 0u) k_sc[c] = 0.0f;
     }
   }
-  if (tid < 64u) {
-    const uint r = tid >> 2u;
-    const uint h = tid & 3u;
-    ws[r][h] = (r < nt) ? w_idx[size_t(t_off + m0 + r) * 4u + size_t(h)] : 0.0f;
-  }
 
   const uint sg_m = (sg >> 1u) * 8u;
   const uint sg_n = (sg & 1u) * 16u;
+  const uint n_ih = p.idx_heads;
   float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
 
-  for (uint h = 0u; h < 4u; ++h) {
+  for (uint h = 0u; h < n_ih; ++h) {
+    if (tid < 16u) {
+      ws[tid] = (tid < nt)
+          ? w_idx[size_t(t_off + m0 + tid) * size_t(n_ih) + size_t(h)]
+          : 0.0f;
+    }
     for (uint idx = tid; idx < 512u; idx += 128u) {
       const uint r = idx >> 5u;
       const uint v4 = idx & 31u;
       threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&Qs[r][v4 << 2u]);
       if (r < nt) {
         const device ushort4* qp = reinterpret_cast<const device ushort4*>(
-            q_idx + (size_t(t_off + m0 + r) * 4u + size_t(h)) * 128u + size_t(v4 << 2u));
+            q_idx + (size_t(t_off + m0 + r) * size_t(n_ih) + size_t(h)) * 128u + size_t(v4 << 2u));
         const ushort4 u = *qp;
         *dst = half4(
             metal::clamp(m5_bf16_ld(u.x), -65504.0f, 65504.0f),
@@ -137,18 +138,18 @@ kernel void oxil_m5_dsa_idx_scores_mma(
     {
       const uint i0 = tid;
       const uint r0 = i0 >> 5u, c0 = i0 & 31u;
-      tot0 = fma(ws[r0][h], metal::max(0.0f, Cs[r0][c0] * k_sc[c0]), tot0);
+      tot0 = fma(ws[r0], metal::max(0.0f, Cs[r0][c0] * k_sc[c0]), tot0);
       const uint i1 = tid + 128u;
       const uint r1 = i1 >> 5u, c1 = i1 & 31u;
-      tot1 = fma(ws[r1][h], metal::max(0.0f, Cs[r1][c1] * k_sc[c1]), tot1);
+      tot1 = fma(ws[r1], metal::max(0.0f, Cs[r1][c1] * k_sc[c1]), tot1);
       const uint i2 = tid + 256u;
       const uint r2 = i2 >> 5u, c2 = i2 & 31u;
-      tot2 = fma(ws[r2][h], metal::max(0.0f, Cs[r2][c2] * k_sc[c2]), tot2);
+      tot2 = fma(ws[r2], metal::max(0.0f, Cs[r2][c2] * k_sc[c2]), tot2);
       const uint i3 = tid + 384u;
       const uint r3 = i3 >> 5u, c3 = i3 & 31u;
-      tot3 = fma(ws[r3][h], metal::max(0.0f, Cs[r3][c3] * k_sc[c3]), tot3);
+      tot3 = fma(ws[r3], metal::max(0.0f, Cs[r3][c3] * k_sc[c3]), tot3);
     }
-    if (h < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (h + 1u < n_ih) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   const float vals[4] = {tot0, tot1, tot2, tot3};
