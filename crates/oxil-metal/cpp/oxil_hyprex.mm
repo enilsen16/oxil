@@ -394,6 +394,50 @@ void HyprexArena::execute_io_batch(const std::vector<IoTask>& tasks) {
   }
 }
 
+bool HyprexArena::maybe_shrink_bypass_on_decode() noexcept {
+  if (bypass_bytes_.load(std::memory_order_relaxed) > kBypassShrinkThreshold &&
+      !OxilContext::instance().m4_poisoned()) {
+    bypass_slabs_.clear();
+    bypass_total_slots_ = 0u;
+    bypass_bytes_.store(0u, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
+bool HyprexArena::try_resolve_hits_only(
+    std::uint32_t tiered_layer_idx,
+    const std::uint32_t* uniq_eids,
+    std::size_t n_uniq,
+    std::uint64_t* out_gpu_addrs) noexcept {
+  if (tiered_layer_idx >= n_tiered_layers_) return false;
+  if (n_uniq == 0u) return true;
+  const std::size_t layer_base = std::size_t(tiered_layer_idx) * std::size_t(experts_per_layer_);
+  for (std::size_t i = 0u; i < n_uniq; ++i) {
+    const std::uint32_t eid = uniq_eids[i];
+    if (eid >= experts_per_layer_ || expert_to_slot_[layer_base + eid] < 0) {
+      return false;
+    }
+  }
+  ++step_id_;
+  ++decode_ticks_;
+  if ((decode_ticks_ & 15u) == 0u) {
+    for (float& sc : scores_) sc *= kDlfuDecay16;
+  }
+  for (std::size_t i = 0u; i < n_uniq; ++i) {
+    const std::size_t gidx = layer_base + uniq_eids[i];
+    scores_[gidx] += 1.0f;
+    last_tick_[gidx] = step_id_;
+    const std::uint32_t slot = static_cast<std::uint32_t>(expert_to_slot_[gidx]);
+    pinned_step_[slot] = step_id_;
+    const std::uint32_t si = slot / slots_per_slab_;
+    const std::uint32_t li = slot % slots_per_slab_;
+    out_gpu_addrs[i] = slabs_[si].gpu_addr + std::uint64_t(li) * slot_stride_;
+  }
+  hits_.fetch_add(n_uniq, std::memory_order_relaxed);
+  return true;
+}
+
 bool HyprexArena::resolve_layer(
     std::uint32_t tiered_layer_idx,
     const std::uint32_t* uniq_eids,
@@ -406,17 +450,8 @@ bool HyprexArena::resolve_layer(
   if (n_uniq == 0u) return false;
 
   // Reclaim large cold-prefill `PrefillBypass` slabs (> 256 MiB) as soon as decode resumes.
-  // Safe because the caller waited on the previous command buffer before entering `resolve_layer`,
-  // and `scratch_res_set` holds ARC refs until the immediately following residency sync drops them.
-  bool bypass_changed = false;
-  if (!is_prefill &&
-      bypass_bytes_.load(std::memory_order_relaxed) > kBypassShrinkThreshold &&
-      !OxilContext::instance().m4_poisoned()) {
-    bypass_slabs_.clear();
-    bypass_total_slots_ = 0u;
-    bypass_bytes_.store(0u, std::memory_order_relaxed);
-    bypass_changed = true;
-  }
+  const bool bypass_shrank = !is_prefill && maybe_shrink_bypass_on_decode();
+  bool bypass_changed = bypass_shrank;
 
   ++step_id_;
   if (!is_prefill) {

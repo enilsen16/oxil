@@ -88,10 +88,23 @@ class HyprexArena {
   // Appends lazy `PrefillBypass` slab buffers to `dst` for Tier-2 scratch residency / Metal 3.
   void append_bypass_buffers(std::vector<id<MTLBuffer>>& dst) const;
 
+  // Reclaims large `PrefillBypass` slabs (> 256 MiB) on decode. Call from the main thread before
+  // spawning async overlap I/O so residency updates never race with `bypass_slabs_`.
+  bool maybe_shrink_bypass_on_decode() noexcept;
+
+  // Lock-free-I/O fast path for decode: returns `true` iff EVERY expert in `uniq_eids` is already
+  // resident in the Tier-1 arena (updating DLFU scores/hits and `out_gpu_addrs` in-place).
+  // Returns `false` with zero state mutations if at least one expert misses.
+  bool try_resolve_hits_only(
+      std::uint32_t tiered_layer_idx,
+      const std::uint32_t* uniq_eids,
+      std::size_t n_uniq,
+      std::uint64_t* out_gpu_addrs) noexcept;
+
   // Resolves `uniq_eids[0..n_uniq-1]` for `tiered_layer_idx`, loading any cache misses from SSD
   // via `F_NOCACHE` parallel aligned `pread` directly into `MTLBuffer.contents`.
   // Writes each expert's 64-bit GPU base address into `out_gpu_addrs[0..n_uniq-1]`.
-  // Returns `true` if `PrefillBypass` allocated a new slab (caller must mark scratch residency dirty).
+  // Returns `true` if `PrefillBypass` allocated or reclaimed a slab (caller marks residency dirty).
   bool resolve_layer(
       std::uint32_t tiered_layer_idx,
       const std::uint32_t* uniq_eids,

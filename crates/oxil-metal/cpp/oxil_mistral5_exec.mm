@@ -215,6 +215,29 @@ M5StepOut m5_forward_core(
         const auto& b = eng->blocks[bi];
         const bool hypic_active_here =
             eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;
+        if (!prof && !any_probe && !hypic_active_here && T < 16u &&
+            b.ffn_kind == 2u && b.stream_experts_ondemand && m5_hyprex_async_mode_a_enabled()) {
+          m5_hyprex_run_block_async_mode_a(
+              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, [&]() {
+                if (!b.is_dsa) {
+                  m5_encode_gdp_core(
+                      s, psos, *eng, b, slot.gdp_states[b.gdp_idx],
+                      sc, L.norm1, sc, L.upd1, L, T, save_spec_snapshots);
+                } else {
+                  m5_encode_dsa_core(
+                      s, psos, *eng,
+                      b.dsa_wq, b.dsa_wk, b.dsa_wv, b.dsa_wo,
+                      b.has_indexer, b.use_sparse,
+                      b.idx_q_ln_w, b.idx_q_ln_b, b.idx_k_ln_w, b.idx_k_ln_b,
+                      b.idx_wq_b, b.idx_wk, b.idx_w_proj,
+                      slot.dsa_caches[b.dsa_idx],
+                      sc, L.norm1, sc, L.upd1, L, T, pos_start);
+                }
+              });
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
+          continue;
+        }
         if (!prof && T <= 4u && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
             !hypic_active_here) {
           if (!b.is_dsa) {

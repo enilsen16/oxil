@@ -114,12 +114,15 @@ M5ScratchLayout compute_scratch_layout(
           : 256u;
   L.fitq_rot = alloc(fitq_rot_bytes);
   L.fitq_splitk = alloc(256u);
-  // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (`T <= 4`).
+  // Dedicated non-aliasing Shortcut MoE scratch:
+  // `mws_{gate,lat,ids,w}` sized up to `T=16` (~57 KiB) for Mode A Async HYPREX overlap across
+  // solo (`T<=4`), batch (`B<=16`), and batch-MTP (`B=4,L=4`); remaining fields for `T<=4` conc.
+  const std::size_t t_hyprex = std::min<std::size_t>(T, 16u);
   const std::size_t t_conc = std::min<std::size_t>(T, 4u);
-  L.mws_gate = alloc(t_conc * e.moe_num_experts * sizeof(float));
-  L.mws_lat = alloc(t_conc * e.moe_latent_dim * 2u);
-  L.mws_ids = alloc(t_conc * e.moe_top_k * sizeof(std::uint32_t));
-  L.mws_w = alloc(t_conc * e.moe_top_k * sizeof(float));
+  L.mws_gate = alloc(t_hyprex * e.moe_num_experts * sizeof(float));
+  L.mws_lat = alloc(t_hyprex * e.moe_latent_dim * 2u);
+  L.mws_ids = alloc(t_hyprex * e.moe_top_k * sizeof(std::uint32_t));
+  L.mws_w = alloc(t_hyprex * e.moe_top_k * sizeof(float));
   L.mws_mid = alloc(t_conc * e.moe_top_k * e.moe_inter_dim * 2u);
   L.mws_slot_out = alloc(t_conc * e.moe_top_k * e.moe_latent_dim * 2u);
   L.mws_routed = alloc(t_conc * e.moe_latent_dim * 2u);

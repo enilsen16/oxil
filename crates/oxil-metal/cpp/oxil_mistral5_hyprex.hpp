@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #ifdef __OBJC__
@@ -80,6 +81,28 @@ void m5_hyprex_run_moe_block(
     std::uint32_t T,
     bool is_prefill,
     bool any_probe);
+
+// Returns `true` when Mode A Async Overlap (`shortcut_moe_pos1`: SSD I/O || GPU Mixer + Shared)
+// is enabled (`OXIL_HYPREX_SYNC=1` forces synchronous path for A/B benchmarking).
+bool m5_hyprex_async_mode_a_enabled() noexcept;
+
+// Mode A Async Overlap for tiered Mistral 5 MoE blocks (`T <= 16`):
+// Appends early router (`L.norm2 -> L.mws_{lat,ids,w}`) onto open `s`, waits, then either:
+//  - 100% HIT fast path: encodes Mixer + Shared + Routed Tail in ONE single command buffer;
+//  - >= 1 MISS overlap path: runs `F_NOCACHE QD=8` miss fetch on GCD concurrently with an async
+//    GPU command buffer executing `encode_mixer() + wide_write_read_norm + shared_w1/w2`, then
+//    dispatches `moe_routed_tail` with zero DVFS idle gap and 0-ULP bit-identical math.
+void m5_hyprex_run_block_async_mode_a(
+    Mistral5EngineImpl& eng,
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const M5GpuBlock& b,
+    std::size_t stage_idx,
+    const std::uint32_t* slot_ids,
+    std::size_t n_slots,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    const std::function<void()>& encode_mixer);
 
 #endif
 
