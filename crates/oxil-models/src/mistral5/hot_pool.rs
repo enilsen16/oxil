@@ -393,19 +393,15 @@ impl Mistral5SessionManager {
         }
         let keep = usize::from(!hard);
         while guard.hot_slots.len() > keep {
-            let idx = guard
-                .hot_slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used)
-                .map_or(0, |(i, _)| i);
+            let Some(idx) = crate::mistral5::hot_pool_evict::select_eviction_victim(
+                &guard.hot_slots,
+                guard.clock,
+                None,
+            ) else {
+                break;
+            };
             let removed = guard.hot_slots.remove(idx);
-            if removed.slot_id == 0 {
-                let _ = self.model.engine().slot_reset(0);
-                guard.slot0_claimed = false;
-            } else {
-                let _ = self.model.engine().slot_destroy(removed.slot_id);
-            }
+            self.evict_and_release_slot(&mut guard, &removed);
             evicted += 1;
         }
         if !hard {
@@ -654,7 +650,7 @@ impl Mistral5SessionManager {
         self.evict_for_incoming_except_locked(guard, incoming_bytes, min_keep, None);
     }
 
-    fn evict_for_incoming_except_locked(
+    pub(crate) fn evict_for_incoming_except_locked(
         &self,
         guard: &mut PoolInner,
         incoming_bytes: u64,
@@ -667,23 +663,15 @@ impl Mistral5SessionManager {
         while guard.hot_slots.len() > min_keep
             && guard.total_pool_bytes().saturating_add(incoming_bytes) > self.cfg.max_pool_bytes
         {
-            let Some(idx) = guard
-                .hot_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| keep_slot_id != Some(s.slot_id))
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i)
-            else {
+            let Some(idx) = crate::mistral5::hot_pool_evict::select_eviction_victim(
+                &guard.hot_slots,
+                guard.clock,
+                keep_slot_id,
+            ) else {
                 break;
             };
             let removed = guard.hot_slots.remove(idx);
-            if removed.slot_id == 0 {
-                let _ = self.model.engine().slot_reset(0);
-                guard.slot0_claimed = false;
-            } else {
-                let _ = self.model.engine().slot_destroy(removed.slot_id);
-            }
+            self.evict_and_release_slot(guard, &removed);
         }
     }
 
@@ -711,12 +699,15 @@ impl Mistral5SessionManager {
             });
             return Ok(guard.hot_slots.len() - 1);
         }
-        let victim_idx = guard
-            .hot_slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| s.last_used)
-            .map_or(0, |(i, _)| i);
+        let victim_idx = crate::mistral5::hot_pool_evict::select_eviction_victim(
+            &guard.hot_slots,
+            guard.clock,
+            None,
+        )
+        .unwrap_or(0);
+        if let Some(victim) = guard.hot_slots.get(victim_idx) {
+            self.spill_evicted_slot_to_ssd(victim);
+        }
         Ok(victim_idx)
     }
 
@@ -725,23 +716,15 @@ impl Mistral5SessionManager {
             return;
         }
         while guard.total_pool_bytes() > self.cfg.max_pool_bytes && guard.hot_slots.len() > 1 {
-            let victim = guard
-                .hot_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.slot_id != keep_slot_id)
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i);
-            let Some(idx) = victim else {
+            let Some(idx) = crate::mistral5::hot_pool_evict::select_eviction_victim(
+                &guard.hot_slots,
+                guard.clock,
+                Some(keep_slot_id),
+            ) else {
                 break;
             };
             let removed = guard.hot_slots.remove(idx);
-            if removed.slot_id == 0 {
-                let _ = self.model.engine().slot_reset(0);
-                guard.slot0_claimed = false;
-            } else {
-                let _ = self.model.engine().slot_destroy(removed.slot_id);
-            }
+            self.evict_and_release_slot(guard, &removed);
         }
     }
 }

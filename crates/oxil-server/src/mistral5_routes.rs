@@ -376,6 +376,21 @@ pub async fn serve_mistral5(
             vision_mode,
         },
     )?;
+    let mut pool_cfg = pool_cfg;
+    if pool_cfg.max_pool_bytes > 0 {
+        let weight_bytes = model.mem_stats().map_or_else(
+            |_| model.mapped_weight_bytes(),
+            |m| m.mapped_shard_bytes.saturating_add(m.owned_weight_bytes),
+        );
+        let phys_ram = oxil_engine::physical_memory_bytes();
+        pool_cfg.max_pool_bytes =
+            pool_cfg
+                .max_pool_bytes
+                .max(oxil_models::default_m5_hot_pool_bytes_for_weights(
+                    phys_ram,
+                    weight_bytes,
+                ));
+    }
     let t_warm = std::time::Instant::now();
     let bos = model.tokenizer.bos_id().0;
     let mtp_active = model.mtp_enabled();

@@ -18,6 +18,7 @@ mod config_mlx;
 #[cfg(test)]
 mod fitq_tests;
 pub mod hot_pool;
+mod hot_pool_evict;
 mod hot_pool_route;
 pub mod hypic;
 mod loader;
@@ -64,6 +65,7 @@ pub use hot_pool::{
     M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
     default_m5_hot_pool_bytes,
 };
+pub use hot_pool_evict::default_m5_hot_pool_bytes_for_weights;
 pub use hypic::{
     HYPIC_M5_ANCHOR_LEN, HYPIC_M5_GDP_PROBE_LAYERS, HYPIC_M5_SEAM_TOKENS, HypicStitchSpan,
     compute_anchor32_hash, plan_hypic_m5_stitches,

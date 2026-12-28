@@ -208,12 +208,20 @@ void encode_dsa_batch_mtp_block(
         e.dsa_topk, e.kv_mode, sp ? 1u : 0u, attn_sc, idx_w_sc, e.dsa_ln_eps, sk, 0u, L};
   }
 
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wq, sc, L_sc.ws0, total_T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wk, sc, L_sc.ws1, total_T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wv, sc, L_sc.ws2, total_T, false, false, e.relu2_clamp);
+  const bool dsa_xt =
+      (total_T == 4u && e.ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil &&
+       blk.dsa_wq.format == kM5GpuLinearGgml);
+  id<MTLBuffer> xt_buf = dsa_xt ? e.ggml_tile_w_buf : nil;
+  if (dsa_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L_sc.norm1, xt_buf, 0u, e.dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wq, sc, L_sc.ws0, total_T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wk, sc, L_sc.ws1, total_T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wv, sc, L_sc.ws2, total_T, false, false, e.relu2_clamp);
   if (blk.has_indexer) {
-    m5_encode_linear(s, psos, sc, L_sc.norm1, blk.idx_wk, sc, L_sc.ws6, total_T, false, false, e.relu2_clamp);
-    m5_encode_linear(s, psos, sc, L_sc.norm1, blk.idx_w_proj, sc, L_sc.ws7, total_T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.idx_wk, sc, L_sc.ws6, total_T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.idx_w_proj, sc, L_sc.ws7, total_T, false, false, e.relu2_clamp);
     if (any_sparse) {
       const std::uint32_t D = e.dim;
       const float eps = e.dsa_ln_eps;
@@ -516,9 +524,16 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
               eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
               total_T, eng->vocab_size);
         } else {
-          m5_encode_linear(
-              s, psos, sc, L_sc.final_h, eng->lm_head, eng->logits_buf, 0u,
-              total_T, false, true, eng->relu2_clamp);
+          const bool lm_xt =
+              (total_T == 4u && eng->lm_head.format == kM5GpuLinearGgml &&
+               eng->ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil);
+          if (lm_xt) {
+            m5_encode_ggml_transpose_x4(s, psos, sc, L_sc.final_h, eng->ggml_tile_w_buf, 0u, eng->dim);
+            s.barrier();
+          }
+          m5_encode_linear_xt(
+              s, psos, sc, L_sc.final_h, lm_xt ? eng->ggml_tile_w_buf : nil, 0u,
+              eng->lm_head, eng->logits_buf, 0u, total_T, false, true, eng->relu2_clamp);
           s.barrier();
           m5_encode_argmax(
               s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,

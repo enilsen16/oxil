@@ -3,10 +3,7 @@
 
 use std::time::Instant;
 
-use oxil_kv::{
-    M5ChunkMeta, M5ChunkRecord, M5S1_FLAG_HAS_GDP, M5S1_FLAG_HAS_HYPIC, M5S1_FLAG_HAS_MTP,
-    SsdWriteConfig,
-};
+use oxil_kv::SsdWriteConfig;
 
 use crate::ModelError;
 use crate::mistral5::batch::M5YieldableOutcome;
@@ -472,7 +469,11 @@ impl Mistral5SessionManager {
             .position(|c| c.end() > start_pos)
             .unwrap_or(chunks.len());
         let mut pos = start_pos;
-        let mut recorded_chunks = 0usize;
+        let mut recorded_chunks = if ssd_admit && !is_multimodal && start_pos > 0 {
+            self.backfill_missing_ssd_prefix_chunks(slot.slot_id, start_pos, chunks)
+        } else {
+            0usize
+        };
         let mut stitched_tokens = 0usize;
         let mut drift_fallbacks = 0usize;
         let mut last_seam_kv_early = 0.0f32;
@@ -726,74 +727,5 @@ impl Mistral5SessionManager {
             prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
             cancelled,
         })
-    }
-
-    pub(super) fn record_chunk_to_ssd(
-        &self,
-        slot_id: u32,
-        chunk: &M5PromptChunk,
-        hypic_bytes: Vec<u8>,
-        anchor32_hash: u64,
-    ) -> Option<(Vec<u8>, bool)> {
-        let ssd = self.ssd.as_ref()?;
-        let (eng, include_mtp, has_hypic) = (
-            self.model.engine(),
-            self.model.mtp_enabled(),
-            !hypic_bytes.is_empty(),
-        );
-        let rows = (usize::try_from(self.layout.num_dsa_layers).ok()? + usize::from(include_mtp))
-            * chunk.len;
-        let (tok_start, tok_len) = (
-            u32::try_from(chunk.start).ok()?,
-            u32::try_from(chunk.len).ok()?,
-        );
-        let meta = M5ChunkMeta {
-            flags: M5S1_FLAG_HAS_GDP
-                | if include_mtp { M5S1_FLAG_HAS_MTP } else { 0 }
-                | if has_hypic { M5S1_FLAG_HAS_HYPIC } else { 0 },
-            kv_mode: self.layout.kv_mode,
-            tok_start,
-            tok_len,
-            num_dsa_layers: self.layout.num_dsa_layers,
-            num_gdp_layers: self.layout.num_gdp_layers,
-            dsa_kv_row_bytes: self.layout.dsa_kv_row_bytes,
-            dsa_idx_row_bytes: self.layout.dsa_idx_row_bytes,
-            model_fingerprint: *self.model.model_fingerprint(),
-            prefix_hash: chunk.prefix_hash,
-            content_hash: chunk.content_hash,
-            kv_len: 0,
-            idx_len: 0,
-            gdp_len: 0,
-            hypic_len: 0,
-            kv_idx_blake3: [0u8; 32],
-            gdp_blake3: [0u8; 32],
-            hypic_blake3: [0u8; 32],
-            anchor32_hash: if has_hypic { anchor32_hash } else { 0 },
-        };
-        if ssd.covers_content(&meta) {
-            return None;
-        }
-        let mut kv_bytes = vec![0u8; rows * usize::try_from(self.layout.dsa_kv_row_bytes).ok()?];
-        let mut idx_bytes = vec![0u8; rows * usize::try_from(self.layout.dsa_idx_row_bytes).ok()?];
-        eng.slice_kv_copy(
-            slot_id,
-            tok_start,
-            tok_len,
-            include_mtp,
-            &mut kv_bytes,
-            &mut idx_bytes,
-        )
-        .ok()?;
-        let gdp_bytes = self.capture_gdp_snapshot(slot_id).ok()?;
-        let queued = ssd
-            .put_async(M5ChunkRecord {
-                meta,
-                kv_bytes,
-                idx_bytes,
-                gdp_bytes: gdp_bytes.clone(),
-                hypic_bytes,
-            })
-            .unwrap_or(false);
-        Some((gdp_bytes, queued))
     }
 }

@@ -515,9 +515,16 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
               eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
               B, eng->vocab_size);
         } else {
-          m5_encode_linear(
-              s, psos, sc, L.final_h, eng->lm_head, eng->logits_buf, 0u,
-              B, false, true, eng->relu2_clamp);
+          const bool lm_xt =
+              (B == 4u && eng->lm_head.format == kM5GpuLinearGgml &&
+               eng->ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil);
+          if (lm_xt) {
+            m5_encode_ggml_transpose_x4(s, psos, sc, L.final_h, eng->ggml_tile_w_buf, 0u, eng->dim);
+            s.barrier();
+          }
+          m5_encode_linear_xt(
+              s, psos, sc, L.final_h, lm_xt ? eng->ggml_tile_w_buf : nil, 0u,
+              eng->lm_head, eng->logits_buf, 0u, B, false, true, eng->relu2_clamp);
           s.barrier();
           if (gpu_sample) {
             eng->sample_arena->reset_scratch();
@@ -546,11 +553,42 @@ rust::Vec<std::uint32_t> m5_forward_batch_core(
       if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
     }
 
-    const auto* fh_ptr = static_cast<const std::uint8_t*>(sc.contents) + L.final_h;
     const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
+    std::vector<std::uint8_t> final_h_copy(std::size_t(B) * row_bytes);
+    std::memcpy(
+        final_h_copy.data(),
+        static_cast<const std::uint8_t*>(sc.contents) + L.final_h,
+        final_h_copy.size());
+
+    // Keep MTP KV caches synced across transient `B = 2..4` non-speculative `L = 1` steps so
+    // a brief `B >= 3` burst never permanently disables MTP for subsequent `B = 1..2` steps!
+    if (eng->mtp.enabled && B <= 4u) {
+      const std::uint32_t prev_active = eng->active_slot_id;
+      for (std::uint32_t r = 0u; r < B; ++r) {
+        auto& sl = *bslots[r];
+        if (sl.kv_pos == 0u || sl.mtp_kv_pos + 1u != sl.kv_pos) continue;
+        eng->active_slot_id = slot_ids[r];
+        eng->ensure_slot_kv_capacity(sl, sl.mtp_kv_pos + 4u, true);
+        M5ScratchLayout L_mtp{};
+        m5_ensure_exact_scratch(*eng, 1u, sl.mtp_kv_pos + 1u, L_mtp);
+        m5_fill_cpu_embeds(
+            *eng, &tokens[r], 1u, 0u, nullptr, nullptr, 0u, 1u,
+            static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L_mtp.ws3);
+        s.begin();
+        eng->sync_residency_and_attach_mtp(s);
+        m5_encode_mtp_layer(
+            s, psos, *eng, eng->scratch_buf, L_mtp.ws3, sl.saved_hidden_buf, 0u,
+            sl.mtp_work_hidden, 0u, L_mtp, 1u, sl.mtp_kv_pos);
+        s.commit_and_wait();
+        sl.mtp_kv_pos += 1u;
+      }
+      eng->active_slot_id = prev_active;
+    }
+
     for (std::uint32_t r = 0u; r < B; ++r) {
-      std::memcpy(bslots[r]->last_hidden_buf.contents, fh_ptr + std::size_t(r) * row_bytes, row_bytes);
-      std::memcpy(bslots[r]->saved_hidden_buf.contents, fh_ptr + std::size_t(r) * row_bytes, row_bytes);
+      const auto* rh = final_h_copy.data() + std::size_t(r) * row_bytes;
+      std::memcpy(bslots[r]->last_hidden_buf.contents, rh, row_bytes);
+      std::memcpy(bslots[r]->saved_hidden_buf.contents, rh, row_bytes);
       bslots[r]->kv_pos += 1u;
       bslots[r]->last_spec_len = 0u;
       bslots[r]->mtp_step0_synced = false;
