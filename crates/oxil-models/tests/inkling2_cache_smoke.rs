@@ -79,53 +79,66 @@ fn snapshot_restore_matches_continuation() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Varied ids, so that rows read in the wrong order change the logits.
+fn token(i: usize) -> u32 {
+    1_000 + u32::try_from((i * 7_919) % 50_000).unwrap_or(0)
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Decodes past the sliding window with and without a live snapshot (in-place
+/// ring writes vs copy-on-write), then rewinds and appends a second turn.
 #[test]
-#[ignore = "requires the local Inkling 2 Mini checkpoint and a long sliding-window run"]
-fn sliding_snapshot_restore_preserves_ring_cache() -> Result<(), Box<dyn std::error::Error>> {
+#[ignore = "requires the local Inkling 2 Mini checkpoint"]
+fn full_window_ring_survives_snapshots_and_second_turn() -> Result<(), Box<dyn std::error::Error>> {
+    const STEPS: usize = 6;
     let model = Inkling2Model::load(&model_dir())?;
-    let window = model.config().sliding_window_size;
+    let start = model.config().sliding_window_size + 2;
+    let ids: Vec<u32> = (0..start + STEPS + 8).map(token).collect();
+    let (prompt, rest) = ids.split_at(start);
+    let (decoded, turn2) = rest.split_at(STEPS);
+
+    let mut owned = model.new_cache()?;
+    let _ = model.forward_hidden_ids(prompt, &mut owned)?;
+    let mut shared = model.new_cache()?;
+    let _ = model.forward_hidden_ids(prompt, &mut shared)?;
+    for (step, id) in decoded.iter().enumerate() {
+        let expected = model.last_token_logits(&[*id], &mut owned)?;
+        let snapshot = shared.snapshot();
+        let first = model.last_token_logits(&[*id], &mut shared)?;
+        let drift = max_diff(&expected, &first);
+        assert!(drift <= 1e-5, "step {step}: copy-on-write drift {drift}");
+        shared.restore(&snapshot);
+        let replay = model.last_token_logits(&[*id], &mut shared)?;
+        let drift = max_diff(&expected, &replay);
+        assert!(
+            drift <= 1e-5,
+            "step {step}: snapshot was modified, drift {drift}"
+        );
+    }
+    // The first step compacts the oversized prefill cache; later ones rotate it.
+    let direct = oxil_backend::oxil_metal::inkling::direct_enabled();
+    let rotated = owned.visits.iter().any(|v| v.ring_start == STEPS - 1);
+    assert_eq!(rotated, direct, "only direct decode should rotate the ring");
+
+    // Prefill chunking alone causes some drift, so use it as the baseline.
+    let second = model.last_token_logits(turn2, &mut owned)?;
+    assert!(owned.visits.iter().all(|v| v.ring_start == 0));
+    let mut fresh = model.new_cache()?;
+    let expected = model.last_token_logits(&ids, &mut fresh)?;
+    let mut split = model.new_cache()?;
+    let _ = model.forward_hidden_ids(&ids[..start + STEPS], &mut split)?;
+    let baseline = max_diff(&expected, &model.last_token_logits(turn2, &mut split)?);
+    let drift = max_diff(&expected, &second);
     assert!(
-        window > 0,
-        "Inkling configuration must define a sliding window"
+        drift <= baseline * 1.5 + 1e-3,
+        "second-turn drift {drift}, chunking baseline {baseline}"
     );
-
-    // Cross the rollover boundary before taking the snapshot. This exercises the
-    // append-capable cache while its physical storage is in ring order.
-    let prompt = vec![199_998_u32; window + 2];
-    let mut cache = model.new_cache()?;
-    let _ = model.forward_hidden_ids(&prompt, &mut cache)?;
-    let snapshot = cache.snapshot();
-    let sliding_visit = model
-        .config()
-        .layer_schedule()
-        .iter()
-        .position(|(layer, _)| model.config().layer_is_sliding(*layer))
-        .ok_or("model has no sliding visit")?;
-    assert_eq!(
-        cache.visits[sliding_visit].ring_start,
-        snapshot.visits[sliding_visit].ring_start
-    );
-
-    let logits = model.last_token_logits(&[150_409], &mut cache)?;
-    let ring_after_decode = cache.visits[sliding_visit].ring_start;
-    assert_ne!(
-        ring_after_decode, snapshot.visits[sliding_visit].ring_start,
-        "decode should advance a full sliding-window ring"
-    );
-
-    // Restoring the snapshot must restore both the tensor handles and the ring
-    // metadata. A shared-buffer mutation would change the continuation here.
-    cache.restore(&snapshot);
-    assert_eq!(
-        cache.visits[sliding_visit].ring_start,
-        snapshot.visits[sliding_visit].ring_start
-    );
-    let logits_restored = model.last_token_logits(&[150_409], &mut cache)?;
-    let max_diff = logits
-        .iter()
-        .zip(logits_restored.iter())
-        .map(|(&a, &b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(max_diff <= 1e-5, "ring snapshot restore drift {max_diff}");
     Ok(())
 }

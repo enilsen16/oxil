@@ -250,7 +250,9 @@ void oxil_metal_inkling_attn_step_external(
 
   const bool sliding = d.sliding != 0u;
   const std::uint32_t copy_old =
-      (sliding && d.new_s == d.window && d.old_s >= d.window) ? (d.new_s - 1u) : d.old_s;
+      (d.ring == 0u && sliding && d.new_s == d.window && d.old_s >= d.window)
+          ? (d.new_s - 1u)
+          : d.old_s;
   const std::uint32_t old_drop = d.old_s - copy_old;
   const std::uint32_t new_row = d.ring != 0u ? d.ring_start : d.new_s - 1u;
   const std::uint32_t splits = split_count(d.new_s);
@@ -280,6 +282,30 @@ void oxil_metal_inkling_attn_step_external(
 
   stream.begin_external(ext);
 
+  if (copy_old > 0u &&
+      (d.old_k_buf != d.new_k_buf || d.old_v_buf != d.new_v_buf)) {
+    InklingCopyParams cp{};
+    cp.nkv = d.n_kv;
+    cp.old_s = d.old_s;
+    cp.new_s = d.new_s;
+    cp.old_drop = old_drop;
+    cp.copy_old = copy_old;
+    cp.d_vecs = d.head_dim / 8u;
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(d.n_kv) * copy_old * cp.d_vecs;
+    const NSUInteger grid = static_cast<NSUInteger>((total + 255ULL) / 256ULL);
+    stream.set_pipeline(pso_copy);
+    stream.set_buffer(old_k, 0);
+    stream.set_buffer(old_v, 1);
+    stream.set_buffer(new_k, 2);
+    stream.set_buffer(new_v, 3);
+    stream.set_bytes(&cp, sizeof(cp), 4);
+    stream.dispatch(MTLSizeMake(grid, 1, 1), MTLSizeMake(256, 1, 1));
+    // A ring copy keeps every physical row in place, so it also writes the row that
+    // `inkling_prepare` replaces. The copy has to finish first.
+    if (d.ring != 0u) stream.barrier();
+  }
+
   InklingPrepParams pp{};
   pp.nh = d.n_heads;
   pp.nkv = d.n_kv;
@@ -306,27 +332,6 @@ void oxil_metal_inkling_attn_step_external(
   stream.dispatch(
       MTLSizeMake(1, static_cast<NSUInteger>(2u * d.n_heads + 2u * d.n_kv), 1),
       MTLSizeMake(32, 1, 1));
-
-  if (copy_old > 0u &&
-      (d.old_k_buf != d.new_k_buf || d.old_v_buf != d.new_v_buf)) {
-    InklingCopyParams cp{};
-    cp.nkv = d.n_kv;
-    cp.old_s = d.old_s;
-    cp.new_s = d.new_s;
-    cp.old_drop = old_drop;
-    cp.copy_old = copy_old;
-    cp.d_vecs = d.head_dim / 8u;
-    const std::uint64_t total =
-        static_cast<std::uint64_t>(d.n_kv) * copy_old * cp.d_vecs;
-    const NSUInteger grid = static_cast<NSUInteger>((total + 255ULL) / 256ULL);
-    stream.set_pipeline(pso_copy);
-    stream.set_buffer(old_k, 0);
-    stream.set_buffer(old_v, 1);
-    stream.set_buffer(new_k, 2);
-    stream.set_buffer(new_v, 3);
-    stream.set_bytes(&cp, sizeof(cp), 4);
-    stream.dispatch(MTLSizeMake(grid, 1, 1), MTLSizeMake(256, 1, 1));
-  }
 
   const std::uint32_t n_dist = std::min(d.new_s, d.rel_extent);
   InklingBiasParams bp{};

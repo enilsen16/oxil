@@ -659,7 +659,10 @@ impl Inkling2Model {
                     .ok_or_else(|| ModelError::InvalidShape("runner missing values".into()))?,
             );
         }
-        cache.advance_ring_starts(&self.config, &old_lengths);
+        // Only the direct kernel writes in ring order; the MLX path stays chronological.
+        if self.decode_runner_direct.get() {
+            cache.advance_ring_starts(&self.config, &old_lengths);
+        }
         let msg_visits = self.decode_message_visits.borrow().clone();
         for visit in msg_visits {
             let msg = it
