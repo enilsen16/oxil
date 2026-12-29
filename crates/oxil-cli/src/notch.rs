@@ -1,6 +1,7 @@
 //! Lifecycle management for the optional native Apple Silicon notch HUD (`oxil notch`).
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -76,6 +77,15 @@ pub fn cmd_start(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe and detaches `oxil-notch` into its own
+    // session so closing the launching terminal or subshell never kills the HUD.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;

@@ -4,6 +4,7 @@
 //! so global push-to-talk / hands-free dictation works 24/7 even while `oxil-server` is stopped.
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -383,6 +384,15 @@ fn cmd_start(cfg: &ServerConfig, active_only: bool, screen: Option<&str>) -> Res
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe and detaches `oxil-notch` into its own
+    // session so closing the launching terminal or subshell never kills OXIL Voice.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
