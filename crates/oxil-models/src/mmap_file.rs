@@ -223,6 +223,12 @@ impl SafetensorsMmap {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Returns the entire mapped shard byte slice.
+    #[must_use]
+    pub(crate) fn file_bytes(&self) -> &[u8] {
+        self.file.as_bytes()
+    }
+
     /// Returns the raw zero-copy byte slice backing `key`.
     pub fn tensor_bytes(&self, key: &str) -> Result<&[u8], ModelError> {
         let meta = self.require(key)?;

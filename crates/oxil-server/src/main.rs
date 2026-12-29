@@ -129,6 +129,14 @@ struct Cli {
     #[arg(long)]
     dflash_dir: Option<PathBuf>,
 
+    /// Optional LoRA adapter directory or `.safetensors` file (PEFT or MLX) served via content-addressed `oxil_zap` cache.
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+
+    /// Extra scale multiplier applied to `--adapter` deltas (default `1.0`; `0.0` = byte-exact pass-through).
+    #[arg(long, default_value_t = 1.0)]
+    adapter_scale: f32,
+
     /// Disable `DFlash2` companion draft auto-discovery and loading (overrides `--dflash-dir`).
     #[arg(long, default_value_t = false)]
     no_dflash: bool,
@@ -234,6 +242,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if raw_args.first().map(String::as_str) == Some("--merge") {
+        return match oxil_server::merge::run_merge_cli(&raw_args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("oxil-server --merge: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let cli = Cli::parse();
     if cli.gpu_timing {
@@ -293,8 +310,41 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
     oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_policy(hyprex_off, hyprex_budget_bytes);
 
-    let model_root = expand_tilde(&cli.model_dir);
+    let mut model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();
+    if !cli.no_load
+        && let Some(ref adapter_raw) = cli.adapter
+    {
+        if !cli.adapter_scale.is_finite() {
+            return Err("--adapter-scale must be finite".into());
+        }
+        let adapter_path = expand_tilde(adapter_raw);
+        let base_dir = if model_root.join("config.json").is_file() {
+            model_root.clone()
+        } else {
+            resolve_checkpoint_dir(&model_root)?
+        };
+        let lora_cache_root = home.as_deref().map_or_else(
+            || std::env::temp_dir().join("oxil-lora-merged"),
+            |h| h.join(".cache").join("oxil").join("lora-merged"),
+        );
+        let (merged_dir, manifest, cache_hit) = oxil_models::resolve_runtime_adapter_dir(
+            &base_dir,
+            &adapter_path,
+            cli.adapter_scale,
+            &lora_cache_root,
+        )?;
+        info!(
+            adapter = %adapter_path.display(),
+            merged_dir = %merged_dir.display(),
+            cache_hit,
+            merged_modules = manifest.merged_modules,
+            synthesized_biases = manifest.synthesized_biases,
+            elapsed_ms = format!("{:.1}", manifest.elapsed_ms),
+            "oxil_zap LoRA adapter ready"
+        );
+        model_root = merged_dir;
+    }
     let ssd_resolved = resolve_ssd_cache_dir(
         cli.ssd_cache_dir.as_deref(),
         cli.no_ssd_cache,

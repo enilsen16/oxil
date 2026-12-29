@@ -7,6 +7,7 @@ mod cpu_affine;
 pub mod fitq;
 pub mod gguf;
 pub mod inkling2;
+pub mod lora;
 mod media;
 mod media_audio;
 mod media_video;
@@ -49,6 +50,10 @@ pub use config::{
 pub use fitq::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
 pub use inkling2::{
     Inkling2Cache, Inkling2Model, encode_inkling_chat, render_inkling_turn_segments,
+};
+pub use lora::{
+    LoraAdapterConfig, LoraMergeOpts, LoraMergeReport, LoraZapManifest, merge_lora_checkpoint,
+    resolve_runtime_adapter_dir,
 };
 pub use media::{
     ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,

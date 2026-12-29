@@ -91,6 +91,10 @@ impl QuantizationMap {
             .or_else(|| self.default.as_ref().map(|q| q.bits))
     }
 
+    pub(crate) fn from_config_value(root: &Value) -> Self {
+        Self::from_value(root)
+    }
+
     fn from_value(root: &Value) -> Self {
         let Some(obj) = root
             .get("quantization")
