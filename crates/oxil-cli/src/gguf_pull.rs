@@ -141,6 +141,8 @@ pub fn is_universal_gguf_arch(arch: &str) -> bool {
             | "gemma2"
             | "gemma3"
             | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
             | "mistral"
             | "mistral3"
     )

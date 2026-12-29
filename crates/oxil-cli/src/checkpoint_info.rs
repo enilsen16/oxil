@@ -325,6 +325,8 @@ fn is_universal_model_config(config: Option<&Value>) -> bool {
             | "gemma2"
             | "gemma3"
             | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
             | "mistral"
     )
 }
