@@ -7,11 +7,11 @@ use std::process::{Command, Stdio};
 use crate::discover::{expand_tilde, find_in_path, pid_alive, send_signal, state_dir};
 use crate::server::ServerConfig;
 
-fn notch_pid_file() -> PathBuf {
+pub(crate) fn notch_pid_file() -> PathBuf {
     state_dir().join("notch.pid")
 }
 
-fn find_notch_bin() -> Result<PathBuf, String> {
+pub(crate) fn find_notch_bin() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("OXIL_NOTCH_BIN")
         && !p.is_empty()
     {
@@ -33,12 +33,12 @@ fn find_notch_bin() -> Result<PathBuf, String> {
     }
     Err(
         "oxil-notch binary not found. Build it with:\n  \
-         swiftc -O -framework AppKit -framework QuartzCore tools/oxil-notch/*.swift -o target/release/oxil-notch"
+         swiftc -O -framework AppKit -framework QuartzCore -framework CoreML -framework AVFoundation -framework Accelerate -framework Carbon tools/oxil-notch/*.swift -o target/release/oxil-notch"
             .to_owned(),
     )
 }
 
-fn running_notch_pid() -> Option<i32> {
+pub(crate) fn running_notch_pid() -> Option<i32> {
     let raw = fs::read_to_string(notch_pid_file()).ok()?;
     let pid = raw.trim().parse::<i32>().ok()?;
     pid_alive(pid).then_some(pid)
@@ -50,6 +50,7 @@ pub fn cmd_start(
     active_only: bool,
     demo: bool,
     screen: Option<&str>,
+    voice: bool,
 ) -> Result<(), String> {
     if let Some(pid) = running_notch_pid() {
         println!("oxil-notch is already running (pid {pid}). Run `oxil notch stop` to close it.");
@@ -64,6 +65,9 @@ pub fn cmd_start(
     if demo {
         cmd.arg("--demo");
     }
+    if voice {
+        cmd.arg("--voice");
+    }
     if let Some(sc) = screen
         && !sc.is_empty()
     {
@@ -75,6 +79,12 @@ pub fn cmd_start(
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
+    let voice_marker = state_dir().join("notch.voice");
+    if voice {
+        let _ = fs::write(&voice_marker, format!("{}\n", child.id()));
+    } else {
+        let _ = fs::remove_file(&voice_marker);
+    }
     let mode = if demo {
         "demo"
     } else if active_only {

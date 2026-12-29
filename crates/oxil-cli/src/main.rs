@@ -31,6 +31,7 @@ mod update;
 mod upgrade;
 mod user_config;
 mod vibe_config;
+mod voice;
 mod watch;
 
 #[cfg(test)]
@@ -136,6 +137,16 @@ enum Commands {
         /// Target display (`auto` follows primary display with simulated notch on external screens; `built-in` locks to physical MacBook notch).
         #[arg(long, value_name = "SCREEN")]
         screen: Option<String>,
+        /// Also enable 24/7 ANE voice dictation inside `oxil-notch`.
+        #[arg(long)]
+        voice: bool,
+    },
+    /// Local Apple Neural Engine voice dictation inside `oxil-notch` (`0%` GPU, works 24/7).
+    #[command(about = "Local Apple Neural Engine voice dictation (Fn push-to-talk, 0% GPU)")]
+    Voice {
+        /// Voice action (`setup`, `start`, `stop`, `status`, `autostart`, `test`). Defaults to `status`.
+        #[command(subcommand)]
+        action: Option<voice::VoiceAction>,
     },
     /// Summarize recent request latency and decode throughput from `telemetry.jsonl`.
     #[command(about = "Summarize recent latency and decode throughput from telemetry.jsonl")]
@@ -504,6 +515,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         | Commands::Stop
         | Commands::Logs
         | Commands::Notch { .. }
+        | Commands::Voice { .. }
         | Commands::Stats { .. }
         | Commands::Serve { .. }
         | Commands::Cache { .. }
@@ -544,8 +556,9 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             active_only,
             demo,
             screen,
+            voice,
         } => match action.as_deref().unwrap_or("start") {
-            "start" => notch::cmd_start(cfg, active_only, demo, screen.as_deref()),
+            "start" => notch::cmd_start(cfg, active_only, demo, screen.as_deref(), voice),
             "stop" => {
                 notch::cmd_stop();
                 Ok(())
@@ -558,6 +571,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 "unknown `oxil notch` action '{other}' (expected start, stop, or status)"
             )),
         },
+        Commands::Voice { action } => voice::dispatch(cfg, action),
         Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
         Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
         Commands::Doctor => doctor::cmd_doctor(cfg),
