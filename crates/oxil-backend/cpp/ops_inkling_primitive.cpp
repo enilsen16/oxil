@@ -29,6 +29,16 @@ std::uint64_t arr_off(const mx::array& a) {
   return static_cast<std::uint64_t>(a.offset());
 }
 
+// MLX buffers are hazard-untracked, and MLX only fences work across command encoders for arrays
+// it was told about. Raw `set_buffer` bindings are invisible to it, so register everything here.
+void track_arrays(
+    mx::metal::CommandEncoder& enc,
+    const std::vector<mx::array>& inputs,
+    const std::vector<mx::array>& outputs) {
+  for (const auto& in : inputs) enc.set_input_array(in, 0);
+  for (const auto& out : outputs) enc.register_output_array(out);
+}
+
 void prepare_cache_output(
     mx::array& out,
     const mx::array& old,
@@ -97,6 +107,7 @@ class InklingDirectAttnPrimitive final : public mx::Primitive {
       prepare_cache_output(outputs[1], inputs[10], true, desc_.new_s);
     }
     auto& enc = mx::metal::get_command_encoder(stream());
+    track_arrays(enc, inputs, outputs);
     oxil::metal::OxilExternalEncoder ext{};
     ext.ctx = &enc;
     ext.set_pipeline = [](void* ctx, void* pso) {
@@ -224,6 +235,7 @@ class InklingLmHeadQ4Primitive final : public mx::Primitive {
     auto& out = outputs[0];
     out.set_data(mx::allocator::malloc(out.nbytes()));
     auto& enc = mx::metal::get_command_encoder(stream());
+    track_arrays(enc, inputs, outputs);
     oxil::metal::OxilExternalEncoder ext{};
     ext.ctx = &enc;
     ext.set_pipeline = [](void* ctx, void* pso) {
