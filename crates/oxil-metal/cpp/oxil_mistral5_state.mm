@@ -475,7 +475,8 @@ bool oxil_metal_m5_selftest() {
         !psos.argmax_s1 || !psos.argmax_s2 ||
         !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_commit_replay || !psos.gdp_gated_rmsnorm ||
         !psos.layernorm || !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
-        !psos.dsa_topk_select || !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
+        !psos.dsa_idx_scores_mma || !psos.dsa_topk_select || !psos.dsa_topk_select_pruned ||
+        !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
         !psos.dsa_attn_mqa_prefill ||
         !psos.moe_router || !psos.moe_w1_mxfp4 || !psos.moe_w2_mxfp4 ||
         !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_compact ||

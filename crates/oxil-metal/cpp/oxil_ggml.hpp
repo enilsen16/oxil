@@ -93,6 +93,7 @@ struct M5GgmlTypePsos {
   id<MTLComputePipelineState> lm_head_argmax_t4 = nil;
   id<MTLComputePipelineState> lm_head_argmax_t4_xt = nil;
   id<MTLComputePipelineState> dequant_to_bf16 = nil;
+  id<MTLComputePipelineState> dequant_to_f16 = nil;
   id<MTLComputePipelineState> gemm_mma = nil;
   id<MTLComputePipelineState> moe_w1 = nil;
   id<MTLComputePipelineState> moe_w2_par = nil;
@@ -100,6 +101,8 @@ struct M5GgmlTypePsos {
   id<MTLComputePipelineState> moe_w2_dedup = nil;
   id<MTLComputePipelineState> moe_w1_grp = nil;
   id<MTLComputePipelineState> moe_w2_grp = nil;
+  id<MTLComputePipelineState> moe_w1_grp_m16 = nil;
+  id<MTLComputePipelineState> moe_w2_grp_m16 = nil;
   id<MTLComputePipelineState> moe_w1_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_grp_nax = nil;
 };
@@ -107,6 +110,7 @@ struct M5GgmlTypePsos {
 struct M5GgmlPsos {
   id<MTLComputePipelineState> scatter_cols = nil;
   id<MTLComputePipelineState> transpose_x4 = nil;
+  id<MTLComputePipelineState> f16_gemm_mma = nil;
 };
 
 /// Returns compile-time specialized Metal PSOs for `ggml_type` (lazy-compiled ONCE per type,

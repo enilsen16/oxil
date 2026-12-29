@@ -212,6 +212,14 @@ M5StepOut m5_forward_core(
       }
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
+        // Mid-stage CB flush every 20 blocks during long-context prefill keeps each Metal CB well
+        // below macOS's 5s watchdog so `session_exec` can sustain `T=1024` at 131K..262K (0-ULP!).
+        if (!prof && !any_probe && T >= 512u && total_kv >= 65536u &&
+            bi > st.block_begin && ((bi - st.block_begin) % 20u) == 0u) {
+          s.commit_and_wait();
+          s.begin();
+          eng->sync_residency_and_attach_stage(s, si);
+        }
         const auto& b = eng->blocks[bi];
         const bool hypic_active_here =
             eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;

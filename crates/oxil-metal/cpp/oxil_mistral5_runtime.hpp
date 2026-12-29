@@ -188,6 +188,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> dsa_idx_scores = nil;
   id<MTLComputePipelineState> dsa_idx_scores_mma = nil;
   id<MTLComputePipelineState> dsa_topk_select = nil;
+  id<MTLComputePipelineState> dsa_topk_select_pruned = nil;
   id<MTLComputePipelineState> dsa_attn_splitk = nil;
   id<MTLComputePipelineState> dsa_attn_reduce = nil;
   id<MTLComputePipelineState> dsa_attn_mqa_prefill = nil;

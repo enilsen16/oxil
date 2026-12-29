@@ -318,6 +318,48 @@ void oxil_metal_ggml_eval_moe(
     std::memcpy(out_bf16.data(), bout.contents, std::size_t(t) * latent_dim * 2u);
 
     if (t >= 16u) {
+      if (tp1.moe_w1_grp_m16 != nil && tp2.moe_w2_grp_m16 != nil) {
+        id<MTLBuffer> bout_m16 = [dev newBufferWithLength:std::size_t(t) * latent_dim * 2u
+                                                  options:MTLResourceStorageModeShared];
+        M5MoeParamsV mp16 = mp;
+        mp16.pad1 = 16u;
+        OxilCommandStream sm16(/*prefer_metal4=*/false, /*attach_weights=*/false);
+        sm16.begin();
+        sm16.use_resources({bw1, bw2}, MTLResourceUsageRead);
+        sm16.set_pipeline(psos.moe_bucket_slots);
+        sm16.set_buffer(mk_vbuf(bids), 0u); sm16.set_buffer(mk_vbuf(btd), 1u);
+        sm16.set_buffer(mk_vbuf(bss), 2u); sm16.set_buffer(mk_vbuf(bind), 3u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 4u);
+        sm16.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(tp1.moe_w1_grp_m16);
+        sm16.set_buffer(mk_vbuf(bx), 0u); sm16.set_buffer(mk_vbuf(btd), 1u);
+        sm16.set_buffer(mk_vbuf(bss), 2u); sm16.set_buffer(mk_vbuf(beptrs), 3u);
+        sm16.set_buffer(mk_vbuf(bmid), 4u); sm16.set_bytes(&mp16, sizeof(mp16), 5u);
+        sm16.dispatch_indirect(mk_vbuf(bind), MTLSizeMake(128u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(tp2.moe_w2_grp_m16);
+        sm16.set_buffer(mk_vbuf(bmid), 0u); sm16.set_buffer(mk_vbuf(bwts), 1u);
+        sm16.set_buffer(mk_vbuf(btd), 2u); sm16.set_buffer(mk_vbuf(bss), 3u);
+        sm16.set_buffer(mk_vbuf(beptrs), 4u); sm16.set_buffer(mk_vbuf(bslot), 5u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 6u);
+        sm16.dispatch_indirect(mk_vbuf(bind, 16u), MTLSizeMake(128u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(psos.moe_w2_reduce);
+        sm16.set_buffer(mk_vbuf(bslot), 0u); sm16.set_buffer(mk_vbuf(bout_m16), 1u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 2u);
+        sm16.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
+        sm16.commit_and_wait();
+        const auto* ref16 = static_cast<const std::uint16_t*>(bout.contents);
+        const auto* got16 = static_cast<const std::uint16_t*>(bout_m16.contents);
+        const std::size_t n_el = std::size_t(t) * latent_dim;
+        for (std::size_t i = 0u; i < n_el; ++i) {
+          if (ref16[i] != got16[i]) {
+            throw std::runtime_error(
+                "oxil-metal ggml MoE m16 vs m32 non-0-ULP mismatch at idx=" + std::to_string(i));
+          }
+        }
+      }
       verify_ggml_moe_nax_compile_once(dev);
       if (ctx.caps().has_metal4_nax && tp1.moe_w1_grp_nax != nil && tp2.moe_w2_grp_nax != nil &&
           (latent_dim % 64u) == 0u && (inter_dim % 64u) == 0u) {

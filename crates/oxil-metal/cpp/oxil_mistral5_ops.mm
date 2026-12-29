@@ -170,14 +170,16 @@ void m5_ensure_exact_scratch(
   constexpr std::size_t kDsaShrinkMin = 32ULL * 1024ULL * 1024ULL;
   constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
   if (total_kv > e.dsa_topk) {
-    // Dynamic sub-tile: 1 single pass for `total_kv <= 32K` (zero extra barriers or idx_k reloads!),
-    // scaling down to `T_sub = 64` at 500K so `dsa_scores_buf` stays strictly `<= 128 MiB`!
-    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    // Dynamic sub-tile: holds `[t_cap, total_kv]` FP32 scores + `[t_cap, ceil(total_kv/32)]` exact
+    // FP32 `block_max` tail inside ONE `<= 128 MiB` buffer (zero extra residency allocations!).
+    const std::size_t n_bmax = (std::size_t(total_kv) + 31u) >> 5u;
+    const std::size_t max_t = kDsaMaxScoresBytes / ((std::size_t(total_kv) + n_bmax) * sizeof(float));
     const std::size_t t_cap = (max_t >= T)
         ? std::size_t(T)
         : std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u)));
-    const std::size_t sc_need =
-        ((t_cap * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
+    const std::size_t sc_b = align256(t_cap * std::size_t(total_kv) * sizeof(float));
+    const std::size_t bm_b = align256(t_cap * n_bmax * sizeof(float));
+    const std::size_t sc_need = (sc_b + bm_b + 16383u) & ~std::size_t(16383u);
     const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
     if (e.dsa_scores_cap < sc_need || shrink) {
       std::size_t alloc_sz = sc_need;
@@ -476,7 +478,8 @@ void m5_encode_dsa_core(
 
   if (run_sparse) {
     constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
-    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    const std::size_t n_bmax = (std::size_t(total_kv) + 31u) >> 5u;
+    const std::size_t max_t = kDsaMaxScoresBytes / ((std::size_t(total_kv) + n_bmax) * sizeof(float));
     const std::uint32_t t_step = (max_t >= T)
         ? T
         : static_cast<std::uint32_t>(std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u))));
@@ -485,29 +488,33 @@ void m5_encode_dsa_core(
       M5DsaParamsHost dp_sub = dp;
       dp_sub.pad0 = t0;
       dp_sub.pad1 = t_sub;
-      if (t_sub >= 8u && psos.dsa_idx_scores_mma != nil) {
+      const bool use_mma_pruned =
+          (t_sub >= 8u) && (psos.dsa_idx_scores_mma != nil) && (psos.dsa_topk_select_pruned != nil);
+      const std::size_t bmax_off = align256(std::size_t(t_sub) * std::size_t(total_kv) * sizeof(float));
+      if (use_mma_pruned) {
         s.set_pipeline(psos.dsa_idx_scores_mma);
-        s.set_buffer(mk_buf(sc, L.ws4), 0u);
-        s.set_buffer(mk_buf(sc, L.ws8), 1u);
-        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
-        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
-        s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
-        s.dispatch(MTLSizeMake((total_kv + 31u) / 32u, (t_sub + 15u) / 16u, 1u), MTLSizeMake(128u, 1u, 1u));
+        s.set_buffer(mk_buf(sc, L.ws4), 0u); s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u); s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_buffer(mk_buf(e.dsa_scores_buf, bmax_off), 4u); s.set_bytes(&dp_sub, sizeof(dp_sub), 5u);
+        s.dispatch(MTLSizeMake((total_kv + 31u) / 32u, (t_sub + 63u) / 64u, 1u), MTLSizeMake(128u, 1u, 1u));
       } else {
         s.set_pipeline(psos.dsa_idx_scores);
-        s.set_buffer(mk_buf(sc, L.ws4), 0u);
-        s.set_buffer(mk_buf(sc, L.ws8), 1u);
-        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
-        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_buffer(mk_buf(sc, L.ws4), 0u); s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u); s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
         s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
         s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, (t_sub + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
       }
       s.barrier();
 
-      s.set_pipeline(psos.dsa_topk_select);
-      s.set_buffer(mk_buf(e.dsa_scores_buf), 0u);
-      s.set_buffer(mk_buf(sc, L.ws9), 1u);
-      s.set_bytes(&dp_sub, sizeof(dp_sub), 2u);
+      if (use_mma_pruned) {
+        s.set_pipeline(psos.dsa_topk_select_pruned);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 0u); s.set_buffer(mk_buf(e.dsa_scores_buf, bmax_off), 1u);
+        s.set_buffer(mk_buf(sc, L.ws9), 2u); s.set_bytes(&dp_sub, sizeof(dp_sub), 3u);
+      } else {
+        s.set_pipeline(psos.dsa_topk_select);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u);
+        s.set_bytes(&dp_sub, sizeof(dp_sub), 2u);
+      }
       s.dispatch(MTLSizeMake(t_sub, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
     }
@@ -613,18 +620,19 @@ void m5_encode_moe_routed_tail(
         s.nax_enabled() &&
         mps.w1_grp_nax != nil && mps.w2_grp_nax != nil &&
         (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u;
-    M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : 32u;
+    const bool use_moe_m16 = !use_moe_nax && (T <= 256u) && (mps.w1_grp_m16 != nil) && (mps.w2_grp_m16 != nil);
+    M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : (use_moe_m16 ? 16u : 32u);
     s.set_pipeline(psos.moe_bucket_slots);
     s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
     s.set_buffer(mk_buf(sc, L.ws12), 2u); s.set_buffer(mk_buf(sc, L.dedup_ind), 3u); s.set_bytes(&mp_grp, sizeof(mp_grp), 4u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
-    s.set_pipeline(use_moe_nax ? mps.w1_grp_nax : mps.w1_grp);
+    s.set_pipeline(use_moe_nax ? mps.w1_grp_nax : (use_moe_m16 ? mps.w1_grp_m16 : mps.w1_grp));
     s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u); s.set_buffer(mk_buf(sc, L.ws12), 2u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u); s.set_buffer(mk_buf(sc, L.ws2), 4u); s.set_bytes(&mp_grp, sizeof(mp_grp), 5u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-    s.set_pipeline(use_moe_nax ? mps.w2_grp_nax : mps.w2_grp);
+    s.set_pipeline(use_moe_nax ? mps.w2_grp_nax : (use_moe_m16 ? mps.w2_grp_m16 : mps.w2_grp));
     s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws10), 1u); s.set_buffer(mk_buf(sc, L.ws11), 2u);
     s.set_buffer(mk_buf(sc, L.ws12), 3u); s.set_buffer(mk_buf(expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.ws1), 5u);
     s.set_bytes(&mp_grp, sizeof(mp_grp), 6u);

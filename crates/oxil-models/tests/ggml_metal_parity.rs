@@ -308,6 +308,11 @@ fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>
         (GgmlType::Q5K, 21usize, 96usize, 512usize, false),
         (GgmlType::Q8_0, 35usize, 72usize, 256usize, false),
         (GgmlType::Mxfp4, 16usize, 65usize, 256usize, true),
+        // D1 (`T > 192` -> `dequant_to_f16` + direct `f16_gemm_mma`) & D2 (`N < 64` at `T > 192`).
+        (GgmlType::Iq2Xs, 256usize, 128usize, 256usize, false),
+        (GgmlType::Iq3S, 256usize, 96usize, 256usize, true),
+        (GgmlType::Q4K, 256usize, 32usize, 512usize, false),
+        (GgmlType::Q6K, 256usize, 128usize, 256usize, true),
         (GgmlType::Q4_1, 17usize, 96usize, 256usize, false),
         (GgmlType::Tq1G, 19usize, 96usize, 512usize, false),
     ];
