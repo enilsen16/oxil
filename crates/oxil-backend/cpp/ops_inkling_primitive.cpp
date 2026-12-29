@@ -99,7 +99,8 @@ class InklingDirectAttnPrimitive final : public mx::Primitive {
     if (inputs.size() != 11u || outputs.size() != 3u) {
       throw std::runtime_error("inkling direct attention primitive arity mismatch");
     }
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
+    // Reused K/V outputs share the old buffers, so only the attention output needs memory.
+    for (std::size_t i = desc_.reuse_cache != 0u ? 2u : 0u; i < outputs.size(); ++i) {
       outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
     }
     if (desc_.reuse_cache != 0u) {
