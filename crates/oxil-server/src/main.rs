@@ -10,7 +10,8 @@ use clap::{Parser, ValueEnum};
 use oxil_backend::{ByteBudget, ComputeBackend, MlxAbiStatus, MlxBackend};
 use oxil_engine::{
     EngineConfig, InferenceEngine, MemoryGuard, MemoryGuardConfig, default_hot_checkpoints,
-    default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
+    default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling,
+    default_memory_ceiling_for_headroom, physical_memory_bytes,
 };
 use oxil_models::{
     KvQuantMode, M5HotPoolConfig, Mistral5Config, Mistral5KvMode, ModelArchitecture, ModelConfig,
@@ -352,13 +353,45 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     );
     let ssd_cache_dir = ssd_resolved.as_ref().map(|(p, _)| p.clone());
     let phys_ram = physical_memory_bytes();
+    let base_ceiling = default_memory_ceiling(phys_ram);
+    let startup_avail = if cli.memory_ceiling_gib.is_none() {
+        oxil_backend::oxil_metal::free_ram_headroom_bytes()
+    } else {
+        0
+    };
     let ceiling = match cli.memory_ceiling_gib {
         Some(gib) => ByteBudget::from_gib(gib),
-        None => default_memory_ceiling(phys_ram),
+        None => default_memory_ceiling_for_headroom(phys_ram, startup_avail),
     };
-    let hot_pool_bytes = default_hot_pool_bytes(phys_ram);
-    let hot_pool_max_slots = default_hot_pool_slots(phys_ram);
-    let hot_pool_max_checkpoints = default_hot_checkpoints(phys_ram);
+    let gib_u64 = 1024u64 * 1024 * 1024;
+    if cli.memory_ceiling_gib.is_none()
+        && startup_avail > 0
+        && base_ceiling.as_bytes().saturating_sub(ceiling.as_bytes()) >= gib_u64
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let (other_apps_gib, avail_gib, base_gib, eff_gib) = (
+            phys_ram.saturating_sub(startup_avail) as f64 / (gib_u64 as f64),
+            startup_avail as f64 / (gib_u64 as f64),
+            base_ceiling.as_bytes() as f64 / (gib_u64 as f64),
+            ceiling.as_bytes() as f64 / (gib_u64 as f64),
+        );
+        warn!(
+            other_apps_gib = format!("{other_apps_gib:.1}"),
+            available_gib = format!("{avail_gib:.1}"),
+            base_ceiling_gib = format!("{base_gib:.1}"),
+            effective_ceiling_gib = format!("{eff_gib:.1}"),
+            "other apps currently hold ~{other_apps_gib:.1} GiB ({avail_gib:.1} GiB available); tightening auto memory ceiling from {base_gib:.1} GiB to {eff_gib:.1} GiB to avoid macOS swap (close heavy apps or pass --memory-ceiling-gib to override)"
+        );
+    }
+    let pool_ram_basis =
+        if cli.memory_ceiling_gib.is_none() && ceiling.as_bytes() < base_ceiling.as_bytes() {
+            phys_ram.min(ceiling.as_bytes().saturating_add(6 * gib_u64))
+        } else {
+            phys_ram
+        };
+    let hot_pool_bytes = default_hot_pool_bytes(pool_ram_basis);
+    let hot_pool_max_slots = default_hot_pool_slots(pool_ram_basis);
+    let hot_pool_max_checkpoints = default_hot_checkpoints(pool_ram_basis);
     let loopback = is_loopback_host(&cli.host);
     let allow_local_media = loopback || cli.allow_local_media;
     if !loopback {
