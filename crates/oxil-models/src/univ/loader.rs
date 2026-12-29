@@ -495,9 +495,27 @@ pub(crate) fn build_dflash_desc(
     let final_norm = map.buf(&format!("{pfx}norm.weight"))?;
     let sel_rank = df_cfg.selector_rank;
     let selector = |name: &str| format!("{pfx}candidate_selector.{name}");
+    let selector_codebook = |name: &str| {
+        let key = selector(name);
+        let b = map.opt_buf(&key);
+        if b.present {
+            b
+        } else {
+            map.opt_buf(&format!("{key}.weight"))
+        }
+    };
     let selector_hidden_proj = map.opt_linear(&selector("hidden_projection"), sel_rank, h);
-    let selector_pred_cb = map.opt_buf(&selector("predecessor_codebook"));
-    let selector_succ_cb = map.opt_buf(&selector("successor_codebook"));
+    let selector_pred_cb = selector_codebook("predecessor_codebook");
+    let selector_succ_cb = selector_codebook("successor_codebook");
+    if sel_rank > 0
+        && (!selector_hidden_proj.present || !selector_pred_cb.present || !selector_succ_cb.present)
+    {
+        return Err(ModelError::MissingWeight(format!(
+            "DFlash2 selector_rank={sel_rank} configured but candidate_selector tensors are incomplete \
+             (hidden_projection={}, predecessor_codebook={}, successor_codebook={})",
+            selector_hidden_proj.present, selector_pred_cb.present, selector_succ_cb.present,
+        )));
+    }
     let effective_sel_rank = if selector_hidden_proj.present {
         selector_hidden_proj.rows
     } else {

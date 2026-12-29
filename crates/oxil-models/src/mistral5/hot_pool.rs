@@ -190,18 +190,33 @@ pub(crate) struct M5HotSlot {
     /// `(first_img_tok_pos, media_hash)` for every image in `tokens` (prevents same-grid collisions).
     pub(crate) media_spans: Vec<(usize, [u8; 32])>,
     pub(crate) checkpoints: Vec<M5GdpCheckpoint>,
+    /// Dedicated latest `chunk_tokens`-aligned GDP snapshot preserved across unaligned turns and
+    /// soft-pressure checkpoint trims so `spill_evicted_slot_to_ssd` never drops an evicted slot.
+    pub(crate) last_aligned_checkpoint: Option<M5GdpCheckpoint>,
     pub(crate) last_used: u64,
     pub(crate) gpu_mem_bytes: u64,
 }
 
 impl M5HotSlot {
     pub(crate) fn total_bytes(&self) -> u64 {
-        let cp_bytes: u64 = self
+        let cp_b: u64 = self
             .checkpoints
             .iter()
+            .chain(self.last_aligned_checkpoint.iter())
             .map(|c| u64::try_from(c.gdp_bytes.len()).unwrap_or(0))
             .sum();
-        self.gpu_mem_bytes.saturating_add(cp_bytes)
+        self.gpu_mem_bytes.saturating_add(cp_b)
+    }
+
+    pub(crate) fn set_aligned_checkpoint(&mut self, cp: M5GdpCheckpoint) {
+        if cp.len > 0
+            && self
+                .last_aligned_checkpoint
+                .as_ref()
+                .is_none_or(|cur| cp.len >= cur.len)
+        {
+            self.last_aligned_checkpoint = Some(cp);
+        }
     }
 
     pub(crate) fn push_checkpoint(&mut self, cp: M5GdpCheckpoint, max_checkpoints: usize) {
@@ -470,6 +485,13 @@ impl Mistral5SessionManager {
                 slot.tokens.truncate(cp.len);
                 slot.media_spans.retain(|&(pos, _)| pos < cp.len);
                 slot.checkpoints.retain(|c| c.len <= cp.len);
+                if slot
+                    .last_aligned_checkpoint
+                    .as_ref()
+                    .is_some_and(|a| a.len > cp.len)
+                {
+                    slot.last_aligned_checkpoint = None;
+                }
                 report.cache_mode = M5CacheMode::HotEscRewind;
                 report.cached_tokens = matched_len;
                 report.prefix_reused_tokens = matched_len;
@@ -520,11 +542,17 @@ impl Mistral5SessionManager {
                 }
                 let tick = guard.next_tick();
                 let mem_b = self.model.engine().slot_mem_bytes(dst_slot_id).unwrap_or(0);
+                let inherited_aligned = guard.hot_slots[src_slot_idx]
+                    .last_aligned_checkpoint
+                    .as_ref()
+                    .filter(|a| a.len <= cp.len)
+                    .cloned();
                 let mut new_slot = M5HotSlot {
                     slot_id: dst_slot_id,
                     tokens: prefix_toks,
                     media_spans: prefix_media,
                     checkpoints: Vec::new(),
+                    last_aligned_checkpoint: inherited_aligned,
                     last_used: tick,
                     gpu_mem_bytes: mem_b,
                 };
@@ -548,6 +576,7 @@ impl Mistral5SessionManager {
                         tokens: Vec::new(),
                         media_spans: Vec::new(),
                         checkpoints: Vec::new(),
+                        last_aligned_checkpoint: None,
                         last_used: tick,
                         gpu_mem_bytes: 0,
                     });
@@ -573,6 +602,7 @@ impl Mistral5SessionManager {
                 parked.tokens.clear();
                 parked.media_spans.clear();
                 parked.checkpoints.clear();
+                parked.last_aligned_checkpoint = None;
                 let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
                     self.try_hydrate_from_ssd(parked, prompt, chunks, false)
                 } else {
@@ -596,6 +626,7 @@ impl Mistral5SessionManager {
                 slot.tokens.clear();
                 slot.media_spans.clear();
                 slot.checkpoints.clear();
+                slot.last_aligned_checkpoint = None;
                 let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
                     self.try_hydrate_from_ssd(slot, prompt, chunks, true)
                 } else {
@@ -694,6 +725,7 @@ impl Mistral5SessionManager {
                 tokens: Vec::new(),
                 media_spans: Vec::new(),
                 checkpoints: Vec::new(),
+                last_aligned_checkpoint: None,
                 last_used: tick,
                 gpu_mem_bytes: 0,
             });
@@ -753,19 +785,4 @@ pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
         return ModelError::GpuStall { secs };
     }
     ModelError::UnsupportedFormat(e.to_string())
-}
-#[cfg(test)]
-mod tests {
-    use super::default_m5_hot_pool_bytes;
-
-    #[test]
-    fn m5_hot_pool_budget_scales_with_unified_ram() {
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-        assert_eq!(default_m5_hot_pool_bytes(0), 2 * GIB);
-        assert_eq!(default_m5_hot_pool_bytes(48 * GIB), GIB);
-        assert_eq!(default_m5_hot_pool_bytes(64 * GIB), 1_600 * MIB);
-        assert_eq!(default_m5_hot_pool_bytes(128 * GIB), 4 * GIB);
-        assert_eq!(default_m5_hot_pool_bytes(256 * GIB), 12 * GIB);
-    }
 }

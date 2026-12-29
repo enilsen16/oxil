@@ -165,8 +165,8 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
   if (total_budget == 0ULL) {
     const std::uint64_t avail = OxilContext::avail_ram_bytes();
     const std::uint64_t os_reserve =
-        (avail >= (48ULL << 30)) ? (6ULL << 30) : ((avail >= (24ULL << 30)) ? (4ULL << 30) : (3584ULL << 20));
-    const std::uint64_t ws_cap = static_cast<std::uint64_t>(double(ws_hw) * 0.84);
+        (avail >= (48ULL << 30)) ? (6ULL << 30) : ((avail >= (24ULL << 30)) ? (3584ULL << 20) : (3072ULL << 20));
+    const std::uint64_t ws_cap = static_cast<std::uint64_t>(double(ws_hw) * 0.90);
     const std::uint64_t avail_cap =
         (avail > os_reserve) ? (avail - os_reserve) : (avail / 2ULL);
     total_budget = (avail > 0ULL) ? std::min(ws_cap, avail_cap) : ws_cap;
@@ -175,7 +175,7 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
   const std::uint64_t reserve_inside_ws =
       (explicit_budget > 0ULL && explicit_budget < (1ULL << 30))
           ? 0ULL
-          : (dflash_overhead + (1024ULL << 20));
+          : (dflash_overhead + (512ULL << 20));
   const std::uint64_t fixed_need = est_dense_bytes + reserve_inside_ws;
   const std::uint64_t expert_budget =
       (total_budget > fixed_need) ? (total_budget - fixed_need) : 0ULL;

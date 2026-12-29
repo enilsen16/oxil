@@ -294,6 +294,7 @@ impl Mistral5SessionManager {
         slot.tokens.clear();
         slot.media_spans.clear();
         slot.checkpoints.clear();
+        slot.last_aligned_checkpoint = None;
         slot.gpu_mem_bytes = eng.slot_mem_bytes(slot.slot_id).unwrap_or(0);
     }
 
@@ -398,15 +399,16 @@ impl Mistral5SessionManager {
 
         slot.tokens.clear();
         slot.tokens.extend_from_slice(&prompt[..restored_tokens]);
+        let restored_cp = M5GdpCheckpoint {
+            len: restored_tokens,
+            mtp_kv_pos: mtp_u32,
+            gdp_bytes,
+        };
+        if restored_tokens.is_multiple_of(self.cfg.chunk_tokens) {
+            slot.set_aligned_checkpoint(restored_cp.clone());
+        }
         if record_checkpoint {
-            slot.push_checkpoint(
-                M5GdpCheckpoint {
-                    len: restored_tokens,
-                    mtp_kv_pos: mtp_u32,
-                    gdp_bytes,
-                },
-                self.cfg.max_checkpoints,
-            );
+            slot.push_checkpoint(restored_cp, self.cfg.max_checkpoints);
         }
         let hyd_ms = t0.elapsed().as_secs_f64() * 1000.0;
         (usable_k, restored_tokens, hyd_ms)
@@ -572,14 +574,26 @@ impl Mistral5SessionManager {
                 ws if ws >= (34u64 << 30) => 1024,
                 _ => 512,
             };
+            // Mid-stage 20-block CB flush in `oxil_mistral5_exec.mm` keeps each CB < 2.5s so we
+            // sustain `T = 1024` (2x higher MoE arithmetic intensity!) all the way to 262K ctx.
             let max_step = match pos {
-                524_288.. => 128,
-                262_144.. => 256,
-                131_072.. => 512,
+                524_288.. => 256,
+                262_144.. => 512,
                 65_536.. => base_step.min(1024),
                 _ => base_step,
             };
             let mut end = (pos + max_step).min(total);
+            // Stop 1 token before `total` on long text turns so we capture a `total - 1`
+            // checkpoint and repeating the exact same prompt hits <100 ms `HotEscRewind` (#101).
+            if end == total
+                && total >= 8_192
+                && end.saturating_sub(pos) > 1
+                && !is_multimodal
+                && !parked
+                && self.cfg.max_checkpoints > 0
+            {
+                end = total - 1;
+            }
             if let Some(span) = stitch_spans.get(next_span_idx)
                 && span.dst_start > pos
             {
@@ -664,6 +678,15 @@ impl Mistral5SessionManager {
             last_tok = step_last;
             pos = end;
             progress.advance(pos);
+            if pos == total.saturating_sub(1)
+                && total >= 8_192
+                && !is_multimodal
+                && !parked
+                && self.cfg.max_checkpoints > 0
+                && let Ok(gdp_bytes) = self.capture_gdp_snapshot(slot.slot_id)
+            {
+                self.push_live_checkpoint(slot, pos, gdp_bytes);
+            }
 
             if let Some(ci) = recording_chunk
                 && let Some(ch) = chunks.get(ci)
@@ -699,16 +722,24 @@ impl Mistral5SessionManager {
                         .then(|| self.record_chunk_to_ssd(slot.slot_id, ch, hypic_blob, anchor))
                         .flatten();
                     recorded_chunks += usize::from(written.as_ref().is_some_and(|w| w.1));
-                    // Mid-prefill rewind checkpoints live in RAM whether or not SSD took the chunk.
+                    // Preserve a dedicated chunk-aligned GDP snapshot for lossless SSD eviction
+                    // spill (independent of `max_checkpoints` unaligned turn rewinds).
                     if !parked
                         && self.ssd.is_some()
                         && pos < total
-                        && self.cfg.max_checkpoints > 0
                         && let Some(gdp_bytes) = written
                             .map(|w| w.0)
                             .or_else(|| self.capture_gdp_snapshot(slot.slot_id).ok())
                     {
-                        self.push_live_checkpoint(slot, pos, gdp_bytes);
+                        let aligned_cp = M5GdpCheckpoint {
+                            len: pos,
+                            mtp_kv_pos: eng.slot_mtp_kv_pos(slot.slot_id).unwrap_or(0),
+                            gdp_bytes,
+                        };
+                        slot.set_aligned_checkpoint(aligned_cp.clone());
+                        if self.cfg.max_checkpoints > 0 {
+                            slot.push_checkpoint(aligned_cp, self.cfg.max_checkpoints);
+                        }
                     }
                 }
                 next_chunk_idx += 1;

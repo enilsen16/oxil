@@ -219,7 +219,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         throw std::runtime_error("oxil-metal m5: fstat shard failed: " + path);
       }
       const std::size_t aligned = align_page(static_cast<std::size_t>(st.st_size));
-      void* ptr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+      void* ptr = ::mmap(nullptr, aligned, PROT_READ, MAP_SHARED, fd, 0);
       ::close(fd);
       if (ptr == MAP_FAILED) {
         throw std::runtime_error("oxil-metal m5: mmap shard failed: " + path);
@@ -747,15 +747,16 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
   tbl.gdp_prep_prefill = get("m5_gdp_prep_prefill_v1", g_src, "oxil_m5_gdp_prep_prefill");
   tbl.gdp_conv_commit = get("m5_gdp_conv_commit_v1", g_src, "oxil_m5_gdp_conv_commit");
-  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v4", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v5", g_src, "oxil_m5_gdp_recur_h3");
   tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");
   tbl.dsa_idx_k_write = get("m5_dsa_idx_k_write", d_src, "oxil_m5_dsa_idx_k_write");
   tbl.dsa_kv_write = get("m5_dsa_kv_write", d_src, "oxil_m5_dsa_kv_write");
   tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v6", d_src, "oxil_m5_dsa_idx_scores");
-  tbl.dsa_idx_scores_mma = get("m5_dsa_idx_scores_mma_v1", dm_src, "oxil_m5_dsa_idx_scores_mma");
+  tbl.dsa_idx_scores_mma = get("m5_dsa_idx_scores_mma_v2", dm_src, "oxil_m5_dsa_idx_scores_mma");
   tbl.dsa_topk_select = get("m5_dsa_topk_select_v2", d_src, "oxil_m5_dsa_topk_select");
+  tbl.dsa_topk_select_pruned = get("m5_dsa_topk_select_pruned_v1", dm_src, "oxil_m5_dsa_topk_select_pruned");
   tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v4", d_src, "oxil_m5_dsa_attn_splitk");
   tbl.dsa_attn_reduce = get("m5_dsa_attn_reduce", d_src, "oxil_m5_dsa_attn_reduce");
   tbl.dsa_attn_mqa_prefill = get("m5_dsa_attn_mqa_prefill_v2", d_src, "oxil_m5_dsa_attn_mqa_prefill");

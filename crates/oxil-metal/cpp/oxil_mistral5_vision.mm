@@ -187,7 +187,7 @@ struct Mistral5VisionImpl {
         sp.file_start = m.first;
         const std::size_t clamped_end = std::min(m.second, file_sz);
         sp.map_len = (clamped_end - sp.file_start + page - 1u) & ~(page - 1u);
-        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(sp.file_start));
+        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(sp.file_start));
         close(fd);
         if (sp.ptr == MAP_FAILED) {
           sp.ptr = nullptr;

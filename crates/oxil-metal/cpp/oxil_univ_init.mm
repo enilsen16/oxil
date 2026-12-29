@@ -156,7 +156,7 @@ UnivShardMap map_shard(const std::string& path, id<MTLDevice> dev, bool advise_w
   }
   out_file_len = static_cast<std::size_t>(st.st_size);
   sm.mmap_len = align_page(out_file_len);
-  void* ptr = ::mmap(nullptr, sm.mmap_len, PROT_READ, MAP_PRIVATE, fd, 0);
+  void* ptr = ::mmap(nullptr, sm.mmap_len, PROT_READ, MAP_SHARED, fd, 0);
   ::close(fd);
   if (ptr == MAP_FAILED) throw std::runtime_error("oxil-metal univ: mmap failed " + path);
   if (advise_willneed) ::madvise(ptr, sm.mmap_len, MADV_WILLNEED);

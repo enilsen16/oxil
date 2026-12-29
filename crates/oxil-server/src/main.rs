@@ -87,7 +87,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = KvQuantArg::Tq4)]
     kv_quant: KvQuantArg,
 
-    /// PLE n-gram table storage (`auto`: mmap on <=52 GiB Macs or 6/8-bit on <=80 GiB, `ram`: GPU RAM, `mmap`: stream from SSD).
+    /// PLE n-gram table storage (`auto`: mmap when total or available RAM <=52 GiB, or 6/8-bit on <=80 GiB; `ram`: GPU RAM; `mmap`: stream from SSD).
     #[arg(long, value_enum, default_value_t = PleOffloadArg::Auto)]
     ple_offload: PleOffloadArg,
 

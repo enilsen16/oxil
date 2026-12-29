@@ -115,6 +115,11 @@ impl Mistral5SessionManager {
             if is_ancestor {
                 let old = guard.hot_slots.remove(i);
                 self.release_slot_handle(guard, &old);
+                if let Some(acp) = old.last_aligned_checkpoint
+                    && acp.len < new_slot.tokens.len()
+                {
+                    new_slot.set_aligned_checkpoint(acp);
+                }
                 for cp in old.checkpoints {
                     if cp.len < new_slot.tokens.len() {
                         new_slot.push_checkpoint(cp, self.cfg.max_checkpoints);
@@ -171,13 +176,21 @@ impl Mistral5SessionManager {
             return;
         }
         // Pick the longest chunk-aligned boundary with an exact GDP snapshot (either live slot
-        // end when aligned, or a saved checkpoint at `ch.end()`).
+        // end when aligned, dedicated `last_aligned_checkpoint`, or a saved rewind checkpoint).
         let mut target: Option<(usize, Vec<u8>)> = None;
         for (idx, ch) in chunks.iter().enumerate().rev() {
             if ch.end() == slot.tokens.len()
                 && let Ok(gdp) = self.capture_gdp_snapshot(slot.slot_id)
             {
                 target = Some((idx, gdp));
+                break;
+            }
+            if let Some(acp) = slot
+                .last_aligned_checkpoint
+                .as_ref()
+                .filter(|c| c.len == ch.end())
+            {
+                target = Some((idx, acp.gdp_bytes.clone()));
                 break;
             }
             if let Some(cp) = slot.checkpoints.iter().find(|c| c.len == ch.end()) {
@@ -352,6 +365,72 @@ impl Mistral5SessionManager {
         self.record_chunk_with_gdp_to_ssd(slot_id, chunk, gdp_bytes, hypic_bytes, anchor32_hash)
     }
 
+    /// Fast `< 0.1 ms` estimate of uncached tokens for `prompt`, inspecting live hot slots,
+    /// checkpoints, and `M5S1` SSD prefix metadata without running GPU work.
+    #[must_use]
+    pub fn estimate_uncached_tokens(
+        &self,
+        prompt: &[u32],
+        media_spans: &[(usize, [u8; 32])],
+    ) -> usize {
+        let plen = prompt.len();
+        if plen == 0 {
+            return 0;
+        }
+        let mut best_cached = 0usize;
+        if let Ok(guard) = self.inner.try_lock() {
+            for hs in &guard.hot_slots {
+                let slen = hs.tokens.len();
+                if slen > best_cached
+                    && slen < plen
+                    && prompt[..slen] == hs.tokens[..]
+                    && media_spans_match(media_spans, &hs.media_spans, slen)
+                {
+                    best_cached = slen;
+                }
+                for cp in hs
+                    .checkpoints
+                    .iter()
+                    .chain(hs.last_aligned_checkpoint.iter())
+                {
+                    if cp.len > best_cached
+                        && cp.len < plen
+                        && cp.len <= slen
+                        && prompt[..cp.len] == hs.tokens[..cp.len]
+                        && media_spans_match(media_spans, &hs.media_spans, cp.len)
+                    {
+                        best_cached = cp.len;
+                    }
+                }
+            }
+        }
+        if best_cached == 0
+            && media_spans.is_empty()
+            && let Some(ssd) = &self.ssd
+        {
+            let chunks = split_m5_prompt_chunks(prompt, self.cfg.chunk_tokens);
+            let mtp_active = self.model.mtp_enabled();
+            for ch in &chunks {
+                if ch.end() >= plen {
+                    break;
+                }
+                let Some(meta) = ssd.lookup_prefix(&ch.prefix_hash) else {
+                    break;
+                };
+                if meta.tok_start as usize != ch.start
+                    || meta.tok_len as usize != ch.len
+                    || (mtp_active && !meta.has_mtp())
+                {
+                    break;
+                }
+                if meta.has_gdp() {
+                    best_cached = ch.end();
+                }
+            }
+        }
+        plen.saturating_sub(best_cached)
+    }
+
     /// Captures a chunk-aligned GDP checkpoint at `len` when `len` aligns to `chunk_tokens`.
     pub(crate) fn capture_aligned_checkpoint(
         &self,
@@ -378,9 +457,21 @@ mod tests {
             tokens: vec![1u32; tokens],
             media_spans: Vec::new(),
             checkpoints: Vec::new(),
+            last_aligned_checkpoint: None,
             last_used,
             gpu_mem_bytes: 0,
         }
+    }
+
+    #[test]
+    fn m5_hot_pool_budget_scales_with_unified_ram() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(default_m5_hot_pool_bytes(0), 2 * GIB);
+        assert_eq!(default_m5_hot_pool_bytes(48 * GIB), GIB);
+        assert_eq!(default_m5_hot_pool_bytes(64 * GIB), 1_600 * MIB);
+        assert_eq!(default_m5_hot_pool_bytes(128 * GIB), 4 * GIB);
+        assert_eq!(default_m5_hot_pool_bytes(256 * GIB), 12 * GIB);
     }
 
     #[test]

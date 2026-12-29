@@ -230,12 +230,10 @@ impl Mistral5Model {
             if is_cancelled() {
                 return Ok(None);
             }
-            let max_step = if pos >= 524_288 {
-                128
-            } else if pos >= 262_144 {
-                256
-            } else {
-                512
+            let max_step = match pos {
+                524_288.. => 256,
+                262_144.. => 512,
+                _ => 1024,
             };
             let end = (pos + max_step).min(total);
             let is_last = end == total;
@@ -456,6 +454,7 @@ impl Mistral5SessionManager {
                     tokens: Vec::new(),
                     media_spans: Vec::new(),
                     checkpoints: Vec::new(),
+                    last_aligned_checkpoint: None,
                     last_used: 0,
                     gpu_mem_bytes: 0,
                 };
@@ -583,12 +582,10 @@ impl Mistral5SessionManager {
             if is_cancelled() {
                 return Ok(None);
             }
-            let max_step = if pos >= 524_288 {
-                128
-            } else if pos >= 262_144 {
-                256
-            } else {
-                512
+            let max_step = match pos {
+                524_288.. => 256,
+                262_144.. => 512,
+                _ => 1024,
             };
             let mut end = (pos + max_step).min(total);
             if let Some(ch) = chunks.get(next_chunk_idx) {
@@ -705,11 +702,13 @@ impl Mistral5SessionManager {
             tokens: prompt_tokens,
             media_spans,
             checkpoints: Vec::new(),
+            last_aligned_checkpoint: None,
             last_used: tick,
             gpu_mem_bytes,
         };
         self.supersede_prefix_ancestors(&mut guard, &mut new_slot);
         if let Some(acp) = aligned_cp {
+            new_slot.set_aligned_checkpoint(acp.clone());
             new_slot.push_checkpoint(acp, self.cfg.max_checkpoints);
         }
         new_slot.push_checkpoint(cp, self.cfg.max_checkpoints);
