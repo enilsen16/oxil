@@ -96,8 +96,8 @@ pub use qwen4::{
     VisualSpan, active_direct_metal_tag, build_mrope_positions, compare_layer_traces,
     compute_interleaved_mrope_cos_sin, compute_logit_oracle_metrics,
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
-    decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
-    plan_qwen4_batch_spec_lens,
+    decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable, is_qwen4_gguf,
+    is_qwen4_gguf_arch, plan_qwen4_batch_spec_lens,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;

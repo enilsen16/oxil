@@ -374,8 +374,13 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Reads and parses `config.json` from a local model directory (or parent of a `.fitq` file).
+    /// Reads and parses `config.json` (or GGUF metadata for `qwen4exp` `.gguf` checkpoints).
     pub fn from_dir(model_dir: &Path) -> Result<Self, ModelError> {
+        if crate::qwen4::is_qwen4_gguf(model_dir) {
+            let catalog = crate::gguf::GgufCatalog::open(model_dir)?;
+            let (cfg, _) = crate::qwen4::gguf_config::parse_qwen4_gguf_config(&catalog, model_dir)?;
+            return Ok(cfg);
+        }
         let (dir, _) = crate::split_fitq_file_path(model_dir);
         let cfg_path = dir.join("config.json");
         let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
