@@ -25,6 +25,7 @@ pub(crate) mod raw {
         fn mlx_compiled_version() -> String;
         fn gpu_is_available() -> bool;
         fn active_memory_bytes() -> u64;
+        fn cache_memory_bytes() -> u64;
         fn peak_memory_bytes() -> u64;
         fn reset_peak_memory();
         fn recommended_working_set_bytes() -> u64;
