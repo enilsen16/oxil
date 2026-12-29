@@ -89,12 +89,14 @@ class InklingDirectAttnPrimitive final : public mx::Primitive {
     if (inputs.size() != 11u || outputs.size() != 3u) {
       throw std::runtime_error("inkling direct attention primitive arity mismatch");
     }
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-      outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
-    }
     if (desc_.reuse_cache != 0u) {
       prepare_cache_output(outputs[0], inputs[9], true, desc_.new_s);
       prepare_cache_output(outputs[1], inputs[10], true, desc_.new_s);
+      outputs[2].set_data(mx::allocator::malloc(outputs[2].nbytes()));
+    } else {
+      for (std::size_t i = 0; i < outputs.size(); ++i) {
+        outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
+      }
     }
     auto& enc = mx::metal::get_command_encoder(stream());
     oxil::metal::OxilExternalEncoder ext{};
