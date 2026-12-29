@@ -203,7 +203,9 @@ impl Mistral5SessionManager {
                     lazy_grammar.as_deref_mut(),
                     tok,
                     guarded,
-                    (step_need_logits && !step_gpu_sample).then_some(&logits_buf[..v]),
+                    (step_need_logits && !step_gpu_sample)
+                        .then(|| logits_buf.get(..v))
+                        .flatten(),
                     sample,
                     &mut rng,
                     max_tokens.saturating_sub(generated.len()),
@@ -333,7 +335,9 @@ impl Mistral5SessionManager {
                     lazy_grammar.as_deref_mut(),
                     tok,
                     guarded,
-                    (step_need_logits && !step_gpu_sample).then_some(&verify_logits[..v]),
+                    (step_need_logits && !step_gpu_sample)
+                        .then(|| verify_logits.get(..v))
+                        .flatten(),
                     sample,
                     &mut rng,
                     max_tokens.saturating_sub(generated.len()),
