@@ -710,13 +710,14 @@ final class NotchContentView: NSView {
             voiceWaveform.isHidden = true
             prefillLipTrack.isHidden = isExpanded
             updateLipShimmer(active: !isExpanded)
-        case .done(let preview, let latencyMs, let copiedOnly):
+        case .done(_, let latencyMs, let copiedOnly):
             monogramView.setFillColor(doneGreen)
             updatePulse(active: false)
+            monogramView.markLayer.opacity = 1.0
             updateLipShimmer(active: false)
             prefillLipTrack.isHidden = true
             voiceWaveform.isHidden = true
-            leftModelLbl.stringValue = copiedOnly ? "Copied" : "✓ \(preview)"
+            leftModelLbl.stringValue = copiedOnly ? "Copied" : "✓ Done"
             rightMetricLbl.stringValue = "\(latencyMs)ms"
             rightMetricLbl.textColor = OxilDS.paper
         case .notice(let msg), .error(let msg):
