@@ -29,6 +29,16 @@ std::uint64_t arr_off(const mx::array& a) {
   return static_cast<std::uint64_t>(a.offset());
 }
 
+// MLX buffers are hazard-untracked, and MLX only fences work across command encoders for arrays
+// it was told about. Raw `set_buffer` bindings are invisible to it, so register everything here.
+void track_arrays(
+    mx::metal::CommandEncoder& enc,
+    const std::vector<mx::array>& inputs,
+    const std::vector<mx::array>& outputs) {
+  for (const auto& in : inputs) enc.set_input_array(in, 0);
+  for (const auto& out : outputs) enc.register_output_array(out);
+}
+
 void prepare_cache_output(
     mx::array& out,
     const mx::array& old,
@@ -89,16 +99,16 @@ class InklingDirectAttnPrimitive final : public mx::Primitive {
     if (inputs.size() != 11u || outputs.size() != 3u) {
       throw std::runtime_error("inkling direct attention primitive arity mismatch");
     }
+    // Reused K/V outputs share the old buffers, so only the attention output needs memory.
+    for (std::size_t i = desc_.reuse_cache != 0u ? 2u : 0u; i < outputs.size(); ++i) {
+      outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
+    }
     if (desc_.reuse_cache != 0u) {
       prepare_cache_output(outputs[0], inputs[9], true, desc_.new_s);
       prepare_cache_output(outputs[1], inputs[10], true, desc_.new_s);
-      outputs[2].set_data(mx::allocator::malloc(outputs[2].nbytes()));
-    } else {
-      for (std::size_t i = 0; i < outputs.size(); ++i) {
-        outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
-      }
     }
     auto& enc = mx::metal::get_command_encoder(stream());
+    track_arrays(enc, inputs, outputs);
     oxil::metal::OxilExternalEncoder ext{};
     ext.ctx = &enc;
     ext.set_pipeline = [](void* ctx, void* pso) {
@@ -226,6 +236,7 @@ class InklingLmHeadQ4Primitive final : public mx::Primitive {
     auto& out = outputs[0];
     out.set_data(mx::allocator::malloc(out.nbytes()));
     auto& enc = mx::metal::get_command_encoder(stream());
+    track_arrays(enc, inputs, outputs);
     oxil::metal::OxilExternalEncoder ext{};
     ext.ctx = &enc;
     ext.set_pipeline = [](void* ctx, void* pso) {
